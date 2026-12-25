@@ -26,6 +26,13 @@ const ignoredPaths = [
   "dev-tooling/reference-repos/**",
 ];
 
+/**
+ * Scripts that run against the packed tarball, not against the repository. They import `tls-ts`,
+ * which self-resolves to `dist/` here, and `dist/` does not exist until the package is built, so the
+ * type-aware rules see `any` instead of the published types. Formatting still applies.
+ */
+const unlintedPaths = ["dev-tooling/package-check/**"];
+
 export default defineConfig({
   fmt: {
     ignorePatterns: [...ignoredPaths],
@@ -56,7 +63,7 @@ export default defineConfig({
       "tls/testing-is-test-only": "error",
     },
     options: { typeAware: true, typeCheck: true },
-    ignorePatterns: [...ignoredPaths],
+    ignorePatterns: [...ignoredPaths, ...unlintedPaths],
   },
   /**
    * The published package is `dist/`, built by `vp pack` (tsdown) into `npm run build`.
