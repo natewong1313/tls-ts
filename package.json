@@ -43,7 +43,8 @@
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",
     "test": "vp test",
-    "verify": "vp run check && vp test run"
+    "verify": "vp run check && vp test run",
+    "prepublishOnly": "vp pack"
   },
   "dependencies": {
     "@peculiar/asn1-schema": "^3.2.0",
