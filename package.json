@@ -69,7 +69,7 @@
     "runtime": {
       "name": "node",
       "version": "24.24.0",
-      "onFail": "warn"
+      "onFail": "download"
     }
   },
   "engines": {
