@@ -42,6 +42,7 @@
     "build": "vp pack",
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",
+    "package-check": "node dev-tooling/package-check/check.mjs",
     "test": "vp test",
     "verify": "vp run check && vp test run",
     "prepublishOnly": "vp pack"
@@ -52,10 +53,12 @@
     "effect": "^4.2.1"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
     "@effect/ai-cloudflare": "^4.2.1",
     "@effect/ai-openai-compat": "^4.2.1",
     "@effect/tsgo": "0.79.0",
     "@effect/vitest": "^4.2.1",
+    "publint": "^0.3.25",
     "traits": "^0.6.1",
     "typescript": "~7.0.2",
     "vite": "catalog:",

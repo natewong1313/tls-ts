@@ -24,3 +24,17 @@ jobs:
         with:
           cache: true
       - run: vp run verify
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@56918a6d0c629c55ae8b88826a7d47fda85769ee # v1.9.0
+        with:
+          cache: true
+      # The suites run against src/. This builds the tarball npm would publish, checks its contents,
+      # runs publint and attw on it, and completes one handshake through the installed package.
+      - run: vp run package-check
