@@ -85,12 +85,15 @@ jobs:
       - name: Lint the tarball
         run: node_modules/.bin/publint tarball/tls-ts-*.tgz
       - name: Check the version is not already published
+        id: registry
         run: |
           version=$(node -p "require('./package.json').version")
           if npm view "tls-ts@$version" version >/dev/null 2>&1; then
-            echo "tls-ts@$version is already on the registry" >&2
-            exit 1
+            echo "tls-ts@$version is already on the registry, so there is nothing to publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
+      # The `./` matters: npm reads a one-slash path like `tarball/tls-ts-0.1.0.tgz` as the GitHub
+      # shorthand `owner/repo` and tries to clone it.
       - name: Publish
-        if: github.event_name == 'push' || inputs.dry_run == false
-        run: npm publish tarball/tls-ts-*.tgz --provenance --access public
+        if: steps.registry.outputs.skip != 'true' && (github.event_name == 'push' || inputs.dry_run == false)
+        run: npm publish ./tarball/tls-ts-*.tgz --provenance --access public
