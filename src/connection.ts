@@ -108,7 +108,14 @@ const State = Data.taggedEnum<State>();
 type Retried = Data.TaggedEnum.Value<State, "Retried">;
 
 /** Whether no later message can move the handshake. */
-const isTerminal = (current: State) => current._tag === "Complete" || current._tag === "Failed";
+const isTerminal = (current: State) =>
+  State.$match(current, {
+    Start: () => false,
+    Retried: () => false,
+    AwaitingFinished: () => false,
+    Complete: () => true,
+    Failed: () => true,
+  });
 
 /**
  * Starts one server handshake.
