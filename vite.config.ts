@@ -58,6 +58,26 @@ export default defineConfig({
     options: { typeAware: true, typeCheck: true },
     ignorePatterns: [...ignoredPaths],
   },
+  /**
+   * The published package is `dist/`, built by `vp pack` (tsdown) into `npm run build`.
+   *
+   * `src/` imports without file extensions, which Node cannot resolve, so the build is what makes the
+   * package importable at all. `deps.neverBundle` keeps `effect` and both `@peculiar` packages
+   * external: a bundled `effect` would give the consumer a second `Layer` and `Service` identity.
+   * `platform: "neutral"` because the handshake uses Web APIs only, so the same build serves Node
+   * and Workers.
+   */
+  pack: {
+    entry: ["src/index.ts"],
+    format: "esm",
+    dts: true,
+    sourcemap: true,
+    clean: true,
+    fixedExtension: false,
+    platform: "neutral",
+    target: "es2023",
+    deps: { neverBundle: true },
+  },
   test: {
     // The property suites run for seconds, and longer on a busy machine or a small CI runner. The
     // default of 5 seconds failed them there with nothing wrong.

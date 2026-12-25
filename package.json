@@ -4,10 +4,15 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "setup-agents": "node dev-tooling/agent-config/setup-agents.mjs",
+    "build": "vp pack",
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",
     "test": "vp test",
