@@ -4,6 +4,16 @@ An experimental TLS 1.3 server handshake for QUIC, in TypeScript on Effect. It c
 handshake messages, including their four-byte headers. The caller owns CRYPTO stream reassembly, input
 limits, packet protection, retransmission, transport parameter validation and connection lifetime.
 
+## Requirements
+
+Node `^20.19.0 || >=22.12.0`. The package is ESM only.
+
+`effect` `^4.2.1`. Install an `effect` that satisfies the same range, so your package manager resolves
+one copy rather than nesting a second. A second copy still works — Effect 4 keys its type identifiers
+and service tags by string, so `Layer.isLayer`, `Schema.is`, `catchTag` and running one copy's layers
+on the other's runtime behave the same — but it doubles the install and lets the two sides drift to
+different minor versions.
+
 ## One server handshake
 
 Supply `tlsLayer` at the Effect composition root. Import a matching private key with
