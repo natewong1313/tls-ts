@@ -2,11 +2,12 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
-import { parseHello } from "./hello";
+import { parseHello, parseOpening } from "./hello";
 import { NAMED_GROUPS } from "./named-group";
 import { encode, fields, h2, h3, list, standard, word } from "./testing/client-hello";
 
-const parse = (input: Uint8Array) => parseHello(input, { protocols: [h3], signatureScheme: 0x807 });
+const parse = (input: Uint8Array) =>
+  parseOpening(input, { protocols: [h3], signatureScheme: 0x807 });
 const rejects = (input: Uint8Array, description: number, name?: string) =>
   expect(parse(input), name).toMatchObject({
     _tag: "Failure",
@@ -18,6 +19,7 @@ const UNRECOGNIZED_EXTENSIONS = [0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0xaaaa, 0xfafa]
 
 const standardResult = () =>
   Result.succeed({
+    _tag: "Ready",
     share: {
       group: NAMED_GROUPS.find(({ id }) => id === 29),
       key: Uint8Array.of(9, ...new Uint8Array(31)),
@@ -33,6 +35,7 @@ const shareKey = (group: 23 | 29) =>
 
 const keyShareResult = (group: 23 | 29) =>
   Result.succeed({
+    _tag: "Ready",
     share: { group: NAMED_GROUPS.find(({ id }) => id === group), key: shareKey(group) },
     protocol: h3,
     transportParameters: Uint8Array.of(7),
@@ -73,12 +76,13 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
         const key = new Uint8Array(group === 23 ? 65 : 32).fill(4);
         const input = fields(group, key, params, protocol);
         input.set(0xaaaa, [...unknown]);
-        const result = parseHello(encode(input), {
+        const result = parseOpening(encode(input), {
           protocols: [protocol, h2],
           signatureScheme: 0x403,
         });
         expect(result).toEqual(
           Result.succeed({
+            _tag: "Ready",
             protocol,
             transportParameters: params,
             share: { group: NAMED_GROUPS.find(({ id }) => id === group), key },
@@ -128,7 +132,6 @@ it("distinguishes missing extensions, incompatible offers and invalid parameters
     [43, [1, 3], 50],
     [13, [0, 2, 4, 1], 40],
     [10, [0, 2, 0, 23], 47],
-    [51, [0, 0], 40],
     [51, [0, 5, 0, 29, 0, 1, 0], 47],
     [16, [0, 2, 1, 0], 120],
     [16, [0, 2, 0, 0], 50],
@@ -245,4 +248,28 @@ it("reports the offset of a nested failure from the start of the message", () =>
   expect(parse(input)).toMatchObject({
     failure: { message: `Expected 9 bytes at offset ${start + 6}, only 2 remain.` },
   });
+});
+
+const oneShot = (input: Uint8Array) =>
+  parseHello(input, { protocols: [h3], signatureScheme: 0x807 });
+
+it("fails a ClientHello that needs a retry when the caller cannot send one", () => {
+  const input = encode(standard().set(51, list([])));
+  expect(oneShot(input)).toMatchObject({
+    _tag: "Failure",
+    failure: { _tag: "TlsAlert", description: 40 },
+  });
+});
+
+it("returns the offer parseHello reads from a ClientHello it can answer", () => {
+  expect(oneShot(encode(standard()))).toEqual(
+    Result.succeed({
+      share: {
+        group: NAMED_GROUPS.find(({ id }) => id === 29),
+        key: Uint8Array.of(9, ...new Uint8Array(31)),
+      },
+      protocol: h3,
+      transportParameters: Uint8Array.of(7),
+    }),
+  );
 });

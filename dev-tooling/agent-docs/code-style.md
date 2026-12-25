@@ -75,7 +75,7 @@ returned `finish` are `Effect.fn("Tls.accept")` and `Effect.fn("Tls.finish")`; a
 reaches a trace is `Effect.fnUntraced`.
 
 Import stable Effect modules from the package root and combine them in one declaration:
-`import { Effect, Redacted, Result, Schema } from "effect"`. Unstable modules come from their
+`import { Data, Effect, Redacted, Result, Schema } from "effect"`. Unstable modules come from their
 entrypoint, such as `effect/crypto`.
 
 Secret key material is `Redacted.Redacted`. Redaction prevents accidental logging and does not erase
@@ -107,6 +107,13 @@ Declare a tagged union that is decoded, validated, or serialized with `Schema.Ta
 construct its values through `X.cases.Tag.make(...)`, which applies the variant's validation at the
 construction site. Declare a field set once and reuse the object in every variant and struct that
 carries it.
+
+A union that is only constructed and matched in-process is a `Data.TaggedEnum` built with
+`Data.taggedEnum`, so the tag is declared once and every value comes from the variant's constructor,
+as `ConnectionEvent` and `Opening` do. Construct those values through the bundle
+(`ConnectionEvent.Complete({ ... })`), never as an object literal, and take a variant's payload from
+its own interface (`ReadyFields`), never from `Omit<ReadyOpening, "_tag">`. A schema there would add
+a decoder nothing calls.
 
 ## Tests
 
