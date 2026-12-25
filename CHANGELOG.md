@@ -3,12 +3,6 @@
 The version flow is: edit this file, run `pnpm version <x.y.z>`, push the tag. The release workflow
 checks that the tag matches `package.json` and publishes with provenance.
 
-## Unreleased
-
-- `createServerConnection` handles one TLS 1.3 handshake, including a
-  HelloRetryRequest when the client needs to send a compatible key share. Existing callers can
-  continue to use `accept` for handshakes that need no retry.
-
 ## 0.1.0
 
 The first release. A TLS 1.3 server handshake for QUIC that consumes complete handshake messages,
