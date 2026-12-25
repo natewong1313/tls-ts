@@ -1,4 +1,4 @@
-import { Bytes, Option, Result } from "effect";
+import { Bytes, Data, Option, Result } from "effect";
 import { Alert, alert, illegal, QuicProtocolViolation, type TlsAlert } from "./errors";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
 import type { ServerIdentity } from "./server-identity";
@@ -19,15 +19,18 @@ export interface ClientShare {
   readonly key: Uint8Array;
 }
 
-/** What the server can do with a first ClientHello. */
-export type Opening = RetryOpening | ReadyOpening;
-
 /** Every way reading a ClientHello can fail. */
 export type HelloError = QuicProtocolViolation | TlsAlert;
 
-/** The server needs another ClientHello to have a key share it can use (RFC 8446 §4.1.4). */
-export interface RetryOpening {
-  readonly _tag: "Retry";
+/** What the server has from a ClientHello it can answer without a retry. */
+export interface ReadyFields {
+  readonly share: ClientShare;
+  readonly protocol: Uint8Array;
+  readonly transportParameters: Uint8Array;
+}
+
+/** What the server has from a ClientHello it needs a retry to answer. */
+export interface RetryFields {
   /** The group to ask for: a group both endpoints support, which the client did not share. */
   readonly group: NamedGroup;
   /** The client's encoded transport parameters, from the first ClientHello. */
@@ -36,13 +39,19 @@ export interface RetryOpening {
   readonly hello: ClientHelloFields;
 }
 
+/** What the server can do with a first ClientHello. */
+export type Opening = Data.TaggedEnum<{
+  Retry: RetryFields;
+  Ready: ReadyFields;
+}>;
+
+const Opening = Data.taggedEnum<Opening>();
+
+/** The server needs another ClientHello to have a key share it can use (RFC 8446 §4.1.4). */
+export type RetryOpening = Data.TaggedEnum.Value<Opening, "Retry">;
+
 /** The server has what it needs from the ClientHello. */
-export interface ReadyOpening {
-  readonly _tag: "Ready";
-  readonly share: ClientShare;
-  readonly protocol: Uint8Array;
-  readonly transportParameters: Uint8Array;
-}
+export type ReadyOpening = Data.TaggedEnum.Value<Opening, "Ready">;
 
 /** `early_data`, which a retried ClientHello must drop and must never add (RFC 8446 §4.1.2). */
 const EARLY_DATA = 42;
@@ -260,15 +269,12 @@ const interpretHello = (
 const retryGroup = (groups: readonly number[]) =>
   Option.fromUndefinedOr(NAMED_GROUPS.find((group) => groups.includes(group.id)));
 
-const ready = (share: ClientShare, offer: HelloOffer): ReadyOpening => ({
-  _tag: "Ready",
-  share,
-  protocol: offer.protocol,
-  transportParameters: offer.transportParameters,
-});
+const ready = (
+  share: ClientShare,
+  { protocol, transportParameters }: Pick<ReadyFields, "protocol" | "transportParameters">,
+): ReadyFields => ({ share, protocol, transportParameters });
 
-const retry = (hello: ClientHelloFields, group: NamedGroup, offer: HelloOffer): RetryOpening => ({
-  _tag: "Retry",
+const retry = (hello: ClientHelloFields, group: NamedGroup, offer: HelloOffer): RetryFields => ({
   group,
   transportParameters: offer.transportParameters,
   hello,
@@ -282,11 +288,11 @@ const opening = (
   const share = preferredShare(offer.shares);
   if (Option.isSome(share)) {
     const chosen = shareFor(share.value.group, share.value.key);
-    return Result.map(chosen, (chosenShare) => ready(chosenShare, offer));
+    return Result.map(chosen, (chosenShare) => Opening.Ready(ready(chosenShare, offer)));
   }
   return Option.match(retryGroup(offer.groups), {
     onNone: () => Result.fail(alert(Alert.HandshakeFailure, "No shared group.")),
-    onSome: (group) => Result.succeed(retry(hello, group, offer)),
+    onSome: (group) => Result.succeed(Opening.Retry(retry(hello, group, offer))),
   });
 };
 
@@ -315,14 +321,10 @@ export const parseOpening = (
 export const parseHello = (
   bytes: Uint8Array,
   identity: Pick<ServerIdentity, "protocols" | "signatureScheme">,
-) =>
+): Result.Result<ReadyFields, HelloError> =>
   Result.flatMap(parseOpening(bytes, identity), (opening) =>
     opening._tag === "Ready"
-      ? Result.succeed({
-          share: opening.share,
-          protocol: opening.protocol,
-          transportParameters: opening.transportParameters,
-        })
+      ? Result.succeed(ready(opening.share, opening))
       : Result.fail(alert(Alert.HandshakeFailure, "No usable key share.")),
   );
 
@@ -459,7 +461,7 @@ export const parseSecondHello = (
   opening: RetryOpening,
   secondBytes: Uint8Array,
   identity: Pick<ServerIdentity, "protocols" | "signatureScheme">,
-): Result.Result<ReadyOpening, HelloError> =>
+): Result.Result<ReadyFields, HelloError> =>
   Result.gen(function* () {
     const second = yield* readRawHello(secondBytes);
     const offer = yield* interpretHello(second, identity);

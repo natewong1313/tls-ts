@@ -9,7 +9,7 @@ import {
   type TlsAlert,
 } from "./errors";
 import { FinishedGate } from "./gate";
-import { type ClientShare, parseHello, type ReadyOpening } from "./hello";
+import { type ClientShare, parseHello, type ReadyFields } from "./hello";
 import type { NamedGroup } from "./named-group";
 import {
   clientVerifier,
@@ -80,9 +80,6 @@ export interface ServerFlight {
 
 /** What a server flight carries, apart from the step that finishes the handshake. */
 export type ServerFlightFields = Omit<ServerFlight, "finish">;
-
-/** What the server needs from a ClientHello it can answer. */
-export type ClientHelloOffer = Omit<ReadyOpening, "_tag">;
 
 const encryptedExtensions = (protocol: Uint8Array, transportParameters: Uint8Array) =>
   message(
@@ -225,7 +222,7 @@ const makeFinish = Effect.fnUntraced(function* (
 export const buildFlight = Effect.fnUntraced(function* (
   identity: ServerIdentity,
   transportParameters: Uint8Array,
-  offer: ClientHelloOffer,
+  offer: ReadyFields,
   transcript: Uint8Array,
 ) {
   const extensions = encryptedExtensions(offer.protocol, transportParameters);

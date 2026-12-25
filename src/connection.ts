@@ -1,16 +1,15 @@
-import { Effect, Exit, Redacted, Semaphore } from "effect";
+import { Data, Effect, Exit, Redacted, Semaphore } from "effect";
 import type { Digest, KeyAgreement, Mac, SecureRandom, Signature } from "effect/crypto";
 import {
   type AcceptError,
   buildFlight,
-  type ClientHelloOffer,
   type Finish,
   helloRetryRequest,
   type ServerFlightFields,
 } from "./accept";
 import { snapshot } from "./bytes";
 import { Alert, alert, cryptographyFailed } from "./errors";
-import { parseOpening, parseSecondHello, type RetryOpening } from "./hello";
+import { parseOpening, parseSecondHello, type ReadyFields, type RetryOpening } from "./hello";
 import { retryTranscript } from "./retry-transcript";
 import type { ServerIdentity } from "./server-identity";
 
@@ -22,9 +21,8 @@ type HandshakeCrypto =
   | SecureRandom.SecureRandom
   | Signature.Signature;
 
-/** The HelloRetryRequest, and the transport parameters of the ClientHello it answers. */
-export interface InitialEvent {
-  readonly _tag: "Initial";
+/** What an `Initial` event carries. */
+interface InitialFields {
   /** The HelloRetryRequest message, to send in Initial packets. */
   readonly initial: Uint8Array;
   /**
@@ -35,18 +33,29 @@ export interface InitialEvent {
   readonly peerTransportParameters: Uint8Array;
 }
 
-/** The server's answer to a ClientHello it can proceed with. */
-export type ServerFlightEvent = ServerFlightFields & { readonly _tag: "ServerFlight" };
-
-/** The handshake is complete, and the client's 1-RTT secret is ready. */
-export interface CompleteEvent {
-  readonly _tag: "Complete";
+/** What a `Complete` event carries. */
+interface CompleteFields {
   /** Protects 1-RTT packets the client sends. */
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
 }
 
 /** One handshake step's result: bytes to send, or a secret to keep. */
-export type ConnectionEvent = InitialEvent | ServerFlightEvent | CompleteEvent;
+export type ConnectionEvent = Data.TaggedEnum<{
+  Initial: InitialFields;
+  ServerFlight: ServerFlightFields;
+  Complete: CompleteFields;
+}>;
+
+const ConnectionEvent = Data.taggedEnum<ConnectionEvent>();
+
+/** The HelloRetryRequest, and the transport parameters of the ClientHello it answers. */
+export type InitialEvent = Data.TaggedEnum.Value<ConnectionEvent, "Initial">;
+
+/** The server's answer to a ClientHello it can proceed with. */
+export type ServerFlightEvent = Data.TaggedEnum.Value<ConnectionEvent, "ServerFlight">;
+
+/** The handshake is complete, and the client's 1-RTT secret is ready. */
+export type CompleteEvent = Data.TaggedEnum.Value<ConnectionEvent, "Complete">;
 
 /**
  * One server handshake, tracked between messages.
@@ -70,23 +79,33 @@ export interface ServerConnection {
   readonly output: Effect.Effect<readonly ConnectionEvent[]>;
 }
 
+/** What the state after a HelloRetryRequest carries. */
+interface RetriedFields {
+  /** The first ClientHello, whose hash replaces it in the transcript (RFC 8446 §4.4.1). */
+  readonly first: Uint8Array;
+  readonly opening: RetryOpening;
+  /** The HelloRetryRequest sent in answer to the first ClientHello. */
+  readonly retry: Uint8Array;
+}
+
+/** What the state before the client's Finished carries. */
+interface AwaitingFinishedFields {
+  readonly finish: Finish;
+}
+
 /** Where one connection's handshake has reached. */
-type State =
-  | { readonly _tag: "Start" }
-  | {
-      readonly _tag: "Retried";
-      /** The first ClientHello, whose hash replaces it in the transcript (RFC 8446 §4.4.1). */
-      readonly first: Uint8Array;
-      readonly opening: RetryOpening;
-      /** The HelloRetryRequest sent in answer to the first ClientHello. */
-      readonly retry: Uint8Array;
-    }
-  | { readonly _tag: "AwaitingFinished"; readonly finish: Finish }
-  | { readonly _tag: "Complete" }
-  | { readonly _tag: "Failed" };
+type State = Data.TaggedEnum<{
+  Start: {};
+  Retried: RetriedFields;
+  AwaitingFinished: AwaitingFinishedFields;
+  Complete: {};
+  Failed: {};
+}>;
+
+const State = Data.taggedEnum<State>();
 
 /** The state between a HelloRetryRequest and the ClientHello that answers it. */
-type Retried = Extract<State, { readonly _tag: "Retried" }>;
+type Retried = Data.TaggedEnum.Value<State, "Retried">;
 
 /** Whether no later message can move the handshake. */
 const isTerminal = (current: State) => current._tag === "Complete" || current._tag === "Failed";
@@ -103,7 +122,7 @@ export const createServerConnection = (
 ): ServerConnection => {
   const parameters = snapshot(transportParameters);
   const serial = Semaphore.makeUnsafe(1);
-  let state: State = { _tag: "Start" };
+  let state: State = State.Start();
   let events: readonly ConnectionEvent[] = [];
 
   const emit = (event: ConnectionEvent) => {
@@ -111,31 +130,32 @@ export const createServerConnection = (
   };
 
   const end = () => {
-    if (!isTerminal(state)) state = { _tag: "Failed" };
+    if (!isTerminal(state)) state = State.Failed();
   };
 
   const endUnlessSuccess = (exit: Exit.Exit<void, AcceptError>) =>
     Exit.isSuccess(exit) ? Effect.void : Effect.sync(end);
 
-  const answer = Effect.fnUntraced(function* (offer: ClientHelloOffer, transcript: Uint8Array) {
+  const answer = Effect.fnUntraced(function* (offer: ReadyFields, transcript: Uint8Array) {
     const accepted = yield* buildFlight(identity, parameters, offer, transcript).pipe(
       Effect.catchTag("CryptoError", cryptographyFailed("TLS cryptography failed.")),
     );
     const { finish, ...flight } = accepted;
-    state = { _tag: "AwaitingFinished", finish };
-    emit({ _tag: "ServerFlight", ...flight });
+    state = State.AwaitingFinished({ finish });
+    emit(ConnectionEvent.ServerFlight(flight));
   });
 
   const open = Effect.fnUntraced(function* (clientHello: Uint8Array) {
     const opening = yield* Effect.fromResult(parseOpening(clientHello, identity));
     if (opening._tag === "Retry") {
       const retry = helloRetryRequest(opening.group);
-      state = { _tag: "Retried", first: clientHello, opening, retry };
-      emit({
-        _tag: "Initial",
-        initial: snapshot(retry),
-        peerTransportParameters: snapshot(opening.transportParameters),
-      });
+      state = State.Retried({ first: clientHello, opening, retry });
+      emit(
+        ConnectionEvent.Initial({
+          initial: snapshot(retry),
+          peerTransportParameters: snapshot(opening.transportParameters),
+        }),
+      );
       return;
     }
     yield* answer(opening, clientHello);
@@ -148,8 +168,8 @@ export const createServerConnection = (
 
   const complete = Effect.fnUntraced(function* (clientFinished: Uint8Array, verify: Finish) {
     const clientApplicationSecret = yield* verify(clientFinished);
-    state = { _tag: "Complete" };
-    emit({ _tag: "Complete", clientApplicationSecret });
+    state = State.Complete();
+    emit(ConnectionEvent.Complete({ clientApplicationSecret }));
   });
 
   const process = Effect.fn("Tls.read")(function* (message: Uint8Array) {

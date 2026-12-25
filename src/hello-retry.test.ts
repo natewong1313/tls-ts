@@ -92,10 +92,9 @@ const retryOpening = (first: Uint8Array): RetryOpening => {
   return opening;
 };
 
-/** The opening a retried ClientHello that shares `key` for X25519 must produce. */
-const readyOpening = (key: Uint8Array) =>
+/** The fields a retried ClientHello that shares `key` for X25519 must produce. */
+const readyFields = (key: Uint8Array) =>
   Result.succeed({
-    _tag: "Ready",
     share: { group: x25519, key },
     protocol: h3,
     transportParameters: Uint8Array.of(7),
@@ -215,7 +214,7 @@ it.effect("accepts a retried ClientHello that changes only what RFC 8446 §4.1.2
           shares: [[X25519, key]],
           extra: [padding(paddingSecond), ...pskExtras(change, age, true)],
         });
-        expect(parseSecondHello(retryOpening(first), second, identity)).toEqual(readyOpening(key));
+        expect(parseSecondHello(retryOpening(first), second, identity)).toEqual(readyFields(key));
       }),
   ),
 );
@@ -226,10 +225,10 @@ it("allows a retried ClientHello to add or remove padding (RFC 8446 §4.1.2)", (
   const shared = hello({ shares: sharesOf(X25519) });
   const retried = hello({ shares: sharesOf(X25519), extra: [padding([0])] });
   expect(parseSecondHello(retryOpening(padded), shared, identity)).toEqual(
-    readyOpening(shareKey(X25519)),
+    readyFields(shareKey(X25519)),
   );
   expect(parseSecondHello(retryOpening(plain), retried, identity)).toEqual(
-    readyOpening(shareKey(X25519)),
+    readyFields(shareKey(X25519)),
   );
 });
 
