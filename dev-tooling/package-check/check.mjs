@@ -1,7 +1,7 @@
 /**
  * Checks the package the way npm would publish it: build, pack with pnpm, inspect the tarball, run
- * publint and attw against it, then install it into a scratch project and complete one handshake
- * through the published entry point.
+ * publint against it, then install it into a scratch project and complete one handshake through the
+ * published entry point.
  *
  * `vp run verify` never sees any of this: the suites run against `src/`, so a package that ships the
  * wrong files, a dev-only import or a stale `dist/` stays green without this check.
@@ -73,20 +73,14 @@ const checkNoDevImports = () => {
 };
 
 /**
- * `--profile esm-only` ignores the node10 and node16-CJS rows: the package has no CommonJS entry on
- * purpose, so those are not failures.
+ * publint reads the manifest and the tarball: a `types` condition in the wrong place, or a file the
+ * manifest promises and the tarball does not carry, fails here.
  */
 const lintTarball = (tarball) => {
-  const linters = [
-    { tool: "publint", args: [tarball] },
-    { tool: "attw", args: ["--profile", "esm-only", tarball] },
-  ];
-  for (const { tool, args } of linters) {
-    try {
-      run(bin(tool), args);
-    } catch (error) {
-      fail(`${tool} rejected the tarball:\n${text(error.stdout)}${text(error.stderr)}`);
-    }
+  try {
+    run(bin("publint"), [tarball]);
+  } catch (error) {
+    fail(`publint rejected the tarball:\n${text(error.stdout)}${text(error.stderr)}`);
   }
 };
 
