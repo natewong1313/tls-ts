@@ -174,18 +174,13 @@ export const createServerConnection = (
 
   const process = Effect.fn("Tls.read")(function* (message: Uint8Array) {
     const current = state;
-    switch (current._tag) {
-      case "Start":
-        return yield* open(message);
-      case "Retried":
-        return yield* retried(message, current);
-      case "AwaitingFinished":
-        return yield* complete(message, current.finish);
-      case "Complete":
-        return yield* alert(Alert.UnexpectedMessage, "The handshake is already complete.");
-      case "Failed":
-        return yield* alert(Alert.UnexpectedMessage, "The handshake has already failed.");
-    }
+    return yield* State.$match(current, {
+      Start: () => open(message),
+      Retried: (previous) => retried(message, previous),
+      AwaitingFinished: (awaiting) => complete(message, awaiting.finish),
+      Complete: () => alert(Alert.UnexpectedMessage, "The handshake is already complete."),
+      Failed: () => alert(Alert.UnexpectedMessage, "The handshake has already failed."),
+    });
   });
 
   const drain = () => {
