@@ -1,12 +1,15 @@
 import { it } from "@effect/vitest";
 import { Deferred, Effect, Fiber, Layer, Redacted, Result } from "effect";
-import { KeyAgreement, Signature } from "effect/crypto";
+import { type CryptoError, KeyAgreement, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
+  type AcceptError,
   type ConnectionEvent,
   createServerConnection,
   makeServerIdentity,
+  type ServerConnection,
   type ServerFlightEvent,
+  type ServerIdentity,
   tlsLayer,
 } from "./index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
@@ -28,6 +31,8 @@ type Agreement = KeyAgreement.KeyAgreement["Service"];
 
 const X25519 = 29;
 const P256 = 23;
+/** A group the server does not support. */
+const P384 = 24;
 const FINISHED_LENGTH = 36;
 /** The client's encoded transport parameters, carried in its ClientHello. */
 const CLIENT_PARAMETERS = Uint8Array.of(7);
@@ -198,6 +203,45 @@ const sharedSecret = Effect.fnUntraced(function* (
   return yield* agreement.deriveSharedSecret(pair.privateKey, peer);
 });
 
+/** The client side of one handshake: the server's identity, and the key share it answers with. */
+interface Client {
+  readonly identity: ServerIdentity;
+  readonly agreement: Agreement;
+  readonly pair: GroupPair;
+  readonly key: Uint8Array;
+}
+
+/** The cryptography `tlsLayer` provides, which a read needs. */
+type Crypto = Layer.Success<typeof tlsLayer>;
+
+/** What driving a connection to the state a case tests can fail with. */
+type SetupError = AcceptError | CryptoError.CryptoError;
+
+/** A client with an X25519 key share. */
+const client = Effect.fnUntraced(function* () {
+  const { agreement, identity, pairs } = yield* fixture();
+  const pair = pairFor(pairs, X25519);
+  return { agreement, identity, pair, key: yield* KeyAgreement.toBytes(pair.publicKey) };
+});
+
+/** The client's view of the keys the server's flight implies, and the Finished it answers with. */
+const handshakeProof = Effect.fnUntraced(function* (
+  { agreement, pair }: Client,
+  flight: ServerFlightEvent,
+  before: readonly Uint8Array[],
+) {
+  const keys = yield* handshakeKeys(
+    yield* sharedSecret(agreement, pair, flight.initial),
+    yield* hash(...before, flight.initial),
+  );
+  const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
+  return {
+    keys,
+    application: yield* keys.application(throughHandshake),
+    finished: frame(20, [...(yield* serverFinished(keys.handshake.client, throughHandshake))]),
+  };
+});
+
 interface Flow {
   readonly name: string;
   readonly group: number;
@@ -258,11 +302,8 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(flight.protocol).toEqual(h3);
   expect(flight.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
   expect(flight.handshake.slice(0, encryptedExtensions.length)).toEqual(encryptedExtensions);
-  const keys = yield* handshakeKeys(
-    yield* sharedSecret(agreement, pair, flight.initial),
-    yield* hash(...before, flight.initial),
-  );
-  expect(keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
+  const derived = yield* handshakeProof({ agreement, identity, pair, key }, flight, before);
+  expect(derived.keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
   const { prefix, proof, finished } = splitFlight(flight.handshake);
   expect(proof.slice(0, 8)).toEqual(
     Uint8Array.of(15, 0, 0, 68, ...ED25519_SIGNATURE_SCHEME, 0, 64),
@@ -274,21 +315,16 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
     ),
   ).toBe(true);
   const serverTag = yield* serverFinished(
-    keys.handshake.server,
+    derived.keys.handshake.server,
     yield* hash(...before, flight.initial, prefix, proof),
   );
   expect(finished).toEqual(frame(20, [...serverTag]));
-  const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
-  const application = yield* keys.application(throughHandshake);
-  expect(Redacted.value(flight.serverApplicationSecret)).toEqual(application.server);
-  const clientFinished = frame(20, [
-    ...(yield* serverFinished(keys.handshake.client, throughHandshake)),
-  ]);
-  yield* connection.read(clientFinished);
+  expect(Redacted.value(flight.serverApplicationSecret)).toEqual(derived.application.server);
+  yield* connection.read(derived.finished);
   const complete = completeEvent(yield* connection.output);
-  expect(Redacted.value(complete.clientApplicationSecret)).toEqual(application.client);
+  expect(Redacted.value(complete.clientApplicationSecret)).toEqual(derived.application.client);
   expect(yield* connection.output).toEqual([]);
-  expect(yield* Effect.flip(connection.read(clientFinished))).toMatchObject({ description: 10 });
+  expect(yield* Effect.flip(connection.read(derived.finished))).toMatchObject({ description: 10 });
 });
 
 for (const flow of FLOWS) {
@@ -370,3 +406,175 @@ it.effect("ends the connection when a read is interrupted while it signs", () =>
     expect(yield* connection.output).toEqual([]);
   }).pipe(Effect.provide(tlsLayer)),
 );
+
+/** A connection that has read nothing yet. */
+const fresh = (client: Client) =>
+  Effect.succeed(createServerConnection(client.identity, SERVER_PARAMETERS.slice()));
+
+/** Reads one message and drains the events it produced. */
+const exchange = (connection: ServerConnection, message: Uint8Array) =>
+  connection.read(message).pipe(Effect.andThen(connection.output));
+
+/** A handshake message whose type no state accepts. */
+const unexpected = () => Uint8Array.of(24, 0, 0, 0);
+
+/** A ClientHello with a usable X25519 share. */
+const shared = (client: Client) => hello([X25519], [[X25519, client.key]]);
+
+/** A ClientHello that lists a group it does not share, so the server asks for a retry. */
+const unshared = () => hello([P256, X25519], []);
+
+/** A ClientHello that lists no group the server supports. */
+const unsupported = () => hello([P384], []);
+
+/** The ClientHello that answers a HelloRetryRequest for X25519. */
+const answeredHello = (client: Client) => hello([P256, X25519], [[X25519, client.key]]);
+
+/** A Finished whose verify_data cannot match the transcript. */
+const wrongFinished = () => frame(20, [...new Uint8Array(32)]);
+
+/** Reaches the state after a HelloRetryRequest. */
+const retried = (client: Client) =>
+  fresh(client).pipe(Effect.tap((connection) => exchange(connection, unshared())));
+
+/** Reaches the state after the server has sent its flight. */
+const answered = (client: Client) =>
+  fresh(client).pipe(Effect.tap((connection) => exchange(connection, shared(client))));
+
+/** Reaches the completed handshake. */
+const completed = Effect.fnUntraced(function* (client: Client) {
+  const connection = yield* fresh(client);
+  const first = shared(client);
+  const flight = flightEvent(yield* exchange(connection, first));
+  yield* exchange(connection, (yield* handshakeProof(client, flight, [first])).finished);
+  return connection;
+});
+
+/** Reaches the state a failed read leaves behind. */
+const failed = (client: Client) =>
+  fresh(client).pipe(
+    Effect.tap((connection) =>
+      Effect.flatMap(Effect.result(connection.read(unexpected())), (read) =>
+        Result.isFailure(read)
+          ? Effect.void
+          : Effect.die(new Error("A message that is not a ClientHello must fail.")),
+      ),
+    ),
+  );
+
+/** One message, and what the connection does with it in the state the case reaches first. */
+interface Case {
+  /** The state, named by the caller's history. */
+  readonly reached: string;
+  /** The message the case reads. */
+  readonly name: string;
+  /** Drives a fresh connection to the state the case tests. */
+  readonly reach: (client: Client) => Effect.Effect<ServerConnection, SetupError, Crypto>;
+  /** The complete handshake message the case reads. */
+  readonly message: (client: Client) => Uint8Array;
+  /** The event tags the read produces, or the alert it fails with. */
+  readonly outcome: { readonly events: readonly string[] } | { readonly alert: number };
+}
+
+/** Every state a connection can reach, against every message a caller can send it. */
+const CASES: readonly Case[] = [
+  {
+    reached: "before any message",
+    name: "a ClientHello with a usable share",
+    reach: fresh,
+    message: shared,
+    outcome: { events: ["ServerFlight"] },
+  },
+  {
+    reached: "before any message",
+    name: "a ClientHello with no usable share",
+    reach: fresh,
+    message: unshared,
+    outcome: { events: ["Initial"] },
+  },
+  {
+    reached: "before any message",
+    name: "a ClientHello with no shared group",
+    reach: fresh,
+    message: unsupported,
+    outcome: { alert: 40 },
+  },
+  {
+    reached: "before any message",
+    name: "a message that is not a ClientHello",
+    reach: fresh,
+    message: unexpected,
+    outcome: { alert: 10 },
+  },
+  {
+    reached: "after a HelloRetryRequest",
+    name: "the ClientHello that answers it",
+    reach: retried,
+    message: answeredHello,
+    outcome: { events: ["ServerFlight"] },
+  },
+  {
+    reached: "after a HelloRetryRequest",
+    name: "a ClientHello that still shares nothing",
+    reach: retried,
+    message: unshared,
+    outcome: { alert: 47 },
+  },
+  {
+    reached: "after a HelloRetryRequest",
+    name: "a Finished",
+    reach: retried,
+    message: wrongFinished,
+    outcome: { alert: 10 },
+  },
+  {
+    reached: "after the server flight",
+    name: "a Finished that does not verify",
+    reach: answered,
+    message: wrongFinished,
+    outcome: { alert: 51 },
+  },
+  {
+    reached: "after the server flight",
+    name: "a second ClientHello",
+    reach: answered,
+    message: shared,
+    outcome: { alert: 10 },
+  },
+  {
+    reached: "after the handshake completed",
+    name: "any message",
+    reach: completed,
+    message: wrongFinished,
+    outcome: { alert: 10 },
+  },
+  {
+    reached: "after a failure",
+    name: "any message",
+    reach: failed,
+    message: shared,
+    outcome: { alert: 10 },
+  },
+];
+
+for (const testCase of CASES) {
+  it.effect(`${testCase.reached}, ${testCase.name}`, () =>
+    Effect.gen(function* () {
+      const side = yield* client();
+      const connection = yield* testCase.reach(side);
+      const read = yield* Effect.result(connection.read(testCase.message(side)));
+      const { outcome } = testCase;
+      if ("alert" in outcome) {
+        expect(read).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "TlsAlert", description: outcome.alert },
+        });
+        expect(yield* connection.output).toEqual([]);
+        return;
+      }
+      expect(read).toMatchObject({ _tag: "Success" });
+      expect((yield* connection.output).map((event) => event._tag)).toEqual(outcome.events);
+      expect(yield* connection.output).toEqual([]);
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+}
