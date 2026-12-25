@@ -6,3 +6,4 @@ tool_timeout_sec = 300
 
 [features]
 omit_skill_descriptions = false
+mcp_lazy_stdio_startup = false
