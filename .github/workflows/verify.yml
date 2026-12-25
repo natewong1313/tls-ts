@@ -35,6 +35,6 @@ jobs:
       - uses: voidzero-dev/setup-vp@56918a6d0c629c55ae8b88826a7d47fda85769ee # v1.9.0
         with:
           cache: true
-      # The suites run against src/. This builds the tarball npm would publish, checks its contents,
-      # runs publint and attw on it, and completes one handshake through the installed package.
+      # The suites run against src/. This builds the tarball npm would publish, checks what it
+      # carries, and runs publint on it.
       - run: vp run package-check

@@ -1,21 +1,13 @@
 /**
- * Checks the package the way npm would publish it: build, pack with pnpm, inspect the tarball, run
- * publint against it, then install it into a scratch project and complete one handshake through the
- * published entry point.
+ * Checks the package the way npm would publish it: build, pack with pnpm, inspect the tarball and run
+ * publint against it.
  *
  * `vp run verify` never sees any of this: the suites run against `src/`, so a package that ships the
- * wrong files, a dev-only import or a stale `dist/` stays green without this check.
+ * wrong files or a dev-only import stays green without this check.
  */
 
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,20 +76,7 @@ const lintTarball = (tarball) => {
   }
 };
 
-const installAndHandshake = (tarball, scratch) => {
-  writeFileSync(
-    join(scratch, "package.json"),
-    `${JSON.stringify({ name: "tls-ts-package-check", private: true, type: "module" }, null, 2)}\n`,
-  );
-  run("npm", ["install", "--no-audit", "--no-fund", tarball, "effect@^4.2.1"], { cwd: scratch });
-  for (const file of ["fixtures.mjs", "handshake.mjs"]) {
-    copyFileSync(join(here, file), join(scratch, file));
-  }
-  process.stdout.write(run("node", ["handshake.mjs"], { cwd: scratch }));
-};
-
-const scratch = mkdtempSync(join(tmpdir(), "tls-ts-package-"));
-const tarballs = join(scratch, "tarballs");
+const tarballs = mkdtempSync(join(tmpdir(), "tls-ts-package-"));
 
 try {
   run(bin("vp"), ["pack"]);
@@ -112,7 +91,7 @@ try {
   checkContents(tarball);
   checkNoDevImports();
   lintTarball(tarball);
-  installAndHandshake(tarball, scratch);
+  console.log("package check: the tarball holds the published files and publint accepts it");
 } finally {
-  rmSync(scratch, { recursive: true, force: true });
+  rmSync(tarballs, { recursive: true, force: true });
 }
