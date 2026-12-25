@@ -43,7 +43,8 @@
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",
     "test": "vp test",
-    "verify": "vp run check && vp test run"
+    "verify": "vp run check && vp test run",
+    "prepublishOnly": "vp pack"
   },
   "dependencies": {
     "@peculiar/asn1-schema": "^3.2.0",
@@ -55,6 +56,7 @@
     "@effect/ai-openai-compat": "^4.2.1",
     "@effect/tsgo": "0.79.0",
     "@effect/vitest": "^4.2.1",
+    "publint": "^0.3.25",
     "traits": "^0.6.1",
     "typescript": "~7.0.2",
     "vite": "catalog:",

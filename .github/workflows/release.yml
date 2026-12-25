@@ -1,0 +1,96 @@
+name: release
+
+# Publishes to npm from a `v*` tag, and can be dry run from the Actions tab.
+#
+# Trusted publishing: the job authenticates with the GitHub OIDC token instead of a stored npm token,
+# and the publish carries a provenance attestation. The package settings on npmjs.com must name this
+# repository and this workflow file. Those settings can only be made once the package exists, so the
+# first release is published by hand and every later one goes through here.
+#
+# Version flow: edit CHANGELOG.md, run `pnpm version <x.y.z>`, push the tag. The tag must match
+# package.json. The tarball is packed with pnpm because `catalog:` devDependency specs resolve to
+# versions there; `npm pack` would leave them as `catalog:`.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, verify and pack without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@56918a6d0c629c55ae8b88826a7d47fda85769ee # v1.9.0
+        with:
+          cache: true
+      - name: Check npm supports trusted publishing
+        run: |
+          npm_version=$(npm --version)
+          echo "npm $npm_version"
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            const supported = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1)));
+            if (!supported) {
+              console.error(`npm ${process.argv[1]} predates trusted publishing, which needs 11.5.1`);
+              process.exit(1);
+            }
+          ' "$npm_version"
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json v$version" >&2
+            exit 1
+          fi
+      - run: vp run verify
+      - run: vp pack
+      - name: Pack the tarball
+        run: pnpm pack --pack-destination tarball
+      - name: Check what the tarball carries
+        run: |
+          expected="package/LICENSE package/README.md package/dist/index.d.ts package/dist/index.js package/dist/index.js.map package/package.json"
+          actual=$(tar -tzf tarball/tls-ts-*.tgz | grep -v '/$' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
+          if [ "$actual" != "$expected" ]; then
+            echo "the tarball should carry exactly: $expected" >&2
+            echo "it carries: $actual" >&2
+            exit 1
+          fi
+      - name: Check dist carries no dev-only import
+        run: |
+          if grep -rlE 'vite-plus|vitest|@effect/vitest|src/testing' dist; then
+            echo "a file above mentions a package that only exists in development" >&2
+            exit 1
+          fi
+      - name: Lint the tarball
+        run: node_modules/.bin/publint tarball/tls-ts-*.tgz
+      - name: Check the version is not already published
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "tls-ts@$version" version >/dev/null 2>&1; then
+            echo "tls-ts@$version is already on the registry" >&2
+            exit 1
+          fi
+      - name: Publish
+        if: github.event_name == 'push' || inputs.dry_run == false
+        run: npm publish tarball/tls-ts-*.tgz --provenance --access public
