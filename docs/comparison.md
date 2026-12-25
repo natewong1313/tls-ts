@@ -1,8 +1,9 @@
 # Server TLS support compared with rustls
 
-[tls-ts](../README.md) can complete a certificate-based TLS 1.3 handshake for QUIC when the
-client offers a supported key share in its first ClientHello. The QUIC connection in quic-ts still
-needs to drive that handshake. See [progress.md](progress.md) for integration and testing work.
+[tls-ts](connection.md) can complete a certificate-based TLS 1.3 handshake for QUIC, including a
+HelloRetryRequest when the client’s first ClientHello lists a supported group without a usable share.
+The QUIC connection in quic-ts still needs to drive that handshake. See [progress.md](progress.md) for
+integration and testing work.
 
 This comparison uses rustls revision `e3b09ee`. The rustls column includes optional features
 and algorithms available with the AWS-LC provider. A check mark means the feature is supported
@@ -41,7 +42,7 @@ within the stated scope. A dash marks features outside the QUIC-only scope of tl
 | CertificateVerify                            | ✅                                  | ✅                                             |
 | Finished generation and verification         | ✅                                  | ✅                                             |
 | ALPN negotiation                             | ✅                                  | ✅                                             |
-| HelloRetryRequest                            | ❌                                  | ✅                                             |
+| HelloRetryRequest                            | ✅                                  | ✅                                             |
 | Session tickets                              | ❌                                  | ✅                                             |
 | Session resumption                           | ❌                                  | ✅                                             |
 | 0-RTT acceptance                             | ❌                                  | ✅                                             |
@@ -52,7 +53,8 @@ within the stated scope. A dash marks features outside the QUIC-only scope of tl
 | Incremental handshake input                  | Requires complete messages          | ✅ Tracks partial messages by encryption level |
 | Derivation of updated QUIC packet keys       | ❌                                  | ✅                                             |
 
-[Credential validation](src/credentials.ts) checks that the configured key can sign for the
+[Credential validation](../src/credentials.ts) checks that the configured key can sign for the
 leaf certificate. The caller remains responsible for chain trust, issuer signatures, host names
-and validity dates. The [handshake API](src/accept.ts) exchanges transport parameter bytes.
-QUIC validates their contents and installs packet keys.
+and validity dates. The [connection API](../src/connection.ts) tracks the handshake, including a
+HelloRetryRequest, and exchanges transport parameter bytes. QUIC validates their contents and installs
+packet keys.

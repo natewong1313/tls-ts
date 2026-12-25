@@ -9,6 +9,7 @@ export const HandshakeType = {
   Certificate: 11,
   CertificateVerify: 15,
   Finished: 20,
+  MessageHash: 254,
 } as const;
 
 type HandshakeType = (typeof HandshakeType)[keyof typeof HandshakeType];
@@ -90,6 +91,16 @@ export class TlsReader {
 
   get remaining(): number {
     return this.bytes.length - this.offset;
+  }
+
+  /** Every byte this reader covers, including the ones it has read. */
+  get content(): Uint8Array {
+    return this.bytes;
+  }
+
+  /** A reader over the same bytes from their start, so a field can be read again. */
+  clone(): TlsReader {
+    return new TlsReader(this.bytes, this.base);
   }
 
   readBytes(length: number): Result.Result<Uint8Array, TlsAlert> {

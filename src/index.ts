@@ -1,4 +1,12 @@
 export { accept, type AcceptError, type ClientOpening, type ServerFlight } from "./accept";
+export {
+  type CompleteEvent,
+  type ConnectionEvent,
+  createServerConnection,
+  type InitialEvent,
+  type ServerConnection,
+  type ServerFlightEvent,
+} from "./connection";
 export { InvalidServerIdentity, QuicProtocolViolation, TlsAlert } from "./errors";
 export {
   makeServerIdentity,

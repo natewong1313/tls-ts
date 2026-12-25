@@ -1,4 +1,5 @@
 import { Result } from "effect";
+import { snapshot } from "./bytes";
 import { Alert, alert } from "./errors";
 import { HandshakeType, readMessage } from "./wire";
 
@@ -9,7 +10,7 @@ export class FinishedGate {
   private pending = true;
 
   /**
-   * Reads a copy of the message's verify_data.
+   * Reads the message's verify_data into a new buffer.
    *
    * The first call closes the gate, even if it fails.
    */
@@ -22,7 +23,7 @@ export class FinishedGate {
       const body = yield* readMessage(bytes, HandshakeType.Finished);
       const verifyData = yield* body.readBytes(VERIFY_DATA_LENGTH);
       yield* body.end();
-      return verifyData.slice();
+      return snapshot(verifyData);
     });
   }
 }
