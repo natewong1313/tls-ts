@@ -1,14 +1,41 @@
 {
   "name": "tls-ts",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "description": "A TLS 1.3 server handshake for QUIC, in TypeScript on Effect. Consumes complete handshake messages and returns the server flight and traffic secrets.",
+  "keywords": [
+    "cryptography",
+    "effect",
+    "handshake",
+    "quic",
+    "tls",
+    "tls1.3",
+    "typescript"
+  ],
+  "homepage": "https://github.com/natewong1313/tls-ts#readme",
+  "bugs": {
+    "url": "https://github.com/natewong1313/tls-ts/issues"
+  },
+  "license": "MIT",
+  "author": "Nate Wong <natewong1@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/natewong1313/tls-ts.git"
+  },
+  "files": [
+    "dist"
+  ],
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "scripts": {
     "setup-agents": "node dev-tooling/agent-config/setup-agents.mjs",
@@ -37,12 +64,15 @@
     "packageManager": {
       "name": "pnpm",
       "version": "12.3.4",
-      "onFail": "download"
+      "onFail": "warn"
     },
     "runtime": {
       "name": "node",
       "version": "24.24.0",
-      "onFail": "download"
+      "onFail": "warn"
     }
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
   }
 }
