@@ -70,7 +70,7 @@ jobs:
       - name: Check what the tarball carries
         run: |
           expected="package/LICENSE package/README.md package/dist/index.d.ts package/dist/index.js package/dist/index.js.map package/package.json"
-          actual=$(tar -tzf tarball/tls-ts-*.tgz | grep -v '/$' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
+          actual=$(tar -tzf tarball/*.tgz | grep -v '/$' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
           if [ "$actual" != "$expected" ]; then
             echo "the tarball should carry exactly: $expected" >&2
             echo "it carries: $actual" >&2
@@ -83,17 +83,17 @@ jobs:
             exit 1
           fi
       - name: Lint the tarball
-        run: node_modules/.bin/publint tarball/tls-ts-*.tgz
+        run: node_modules/.bin/publint tarball/*.tgz
       - name: Check the version is not already published
         id: registry
         run: |
           version=$(node -p "require('./package.json').version")
-          if npm view "tls-ts@$version" version >/dev/null 2>&1; then
-            echo "tls-ts@$version is already on the registry, so there is nothing to publish"
+          if npm view "@natewong1313/tls-ts@$version" version >/dev/null 2>&1; then
+            echo "@natewong1313/tls-ts@$version is already on the registry, so there is nothing to publish"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
       # The `./` matters: npm reads a one-slash path like `tarball/tls-ts-0.1.0.tgz` as the GitHub
       # shorthand `owner/repo` and tries to clone it.
       - name: Publish
         if: steps.registry.outputs.skip != 'true' && (github.event_name == 'push' || inputs.dry_run == false)
-        run: npm publish ./tarball/tls-ts-*.tgz --provenance --access public
+        run: npm publish ./tarball/*.tgz --provenance --access public

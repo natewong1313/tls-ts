@@ -1,5 +1,5 @@
 {
-  "name": "tls-ts",
+  "name": "@natewong1313/tls-ts",
   "version": "0.1.0",
   "description": "A TLS 1.3 server handshake for QUIC, in TypeScript on Effect. Consumes complete handshake messages and returns the server flight and traffic secrets.",
   "keywords": [
