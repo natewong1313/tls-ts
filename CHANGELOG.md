@@ -5,7 +5,7 @@ checks that the tag matches `package.json` and publishes with provenance.
 
 ## Unreleased
 
-- [`createServerConnection`](docs/connection.md) handles one TLS 1.3 handshake, including a
+- `createServerConnection` handles one TLS 1.3 handshake, including a
   HelloRetryRequest when the client needs to send a compatible key share. Existing callers can
   continue to use `accept` for handshakes that need no retry.
 

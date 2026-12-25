@@ -1,6 +1,6 @@
 # TLS 1.3 server progress
 
-**Experimental.** [The server connection](connection.md) can complete a certificate-based handshake when given
+**Experimental.** [The package](../README.md) can complete a certificate-based handshake when given
 complete QUIC CRYPTO messages, including a HelloRetryRequest when the client omits a usable share. The
 QUIC connection in quic-ts still answers with `handshake: () => Effect.never`. Wiring the two together
 is the next milestone.
