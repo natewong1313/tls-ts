@@ -1,0 +1,10 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "traits": {
+      "command": "pnpm",
+      "args": ["exec", "traits", "mcp"],
+      "description": "Derive reusable project traits and check code against them"
+    }
+  }
+}

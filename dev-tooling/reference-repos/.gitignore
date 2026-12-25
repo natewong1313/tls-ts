@@ -1,0 +1,3 @@
+# Cloned upstream repositories, fetched by `vp run setup-agents`.
+*
+!.gitignore

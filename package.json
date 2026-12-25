@@ -1,0 +1,43 @@
+{
+  "name": "tls-ts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "setup-agents": "node dev-tooling/agent-config/setup-agents.mjs",
+    "check": "effect-tsgo vp check",
+    "lint": "effect-tsgo vp lint",
+    "test": "vp test",
+    "verify": "vp run check && vp test run"
+  },
+  "dependencies": {
+    "@peculiar/asn1-schema": "^3.2.0",
+    "@peculiar/asn1-x509": "^3.2.0",
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "@effect/ai-cloudflare": "^4.2.1",
+    "@effect/ai-openai-compat": "^4.2.1",
+    "@effect/tsgo": "0.79.0",
+    "@effect/vitest": "^4.2.1",
+    "traits": "^0.6.1",
+    "typescript": "~7.0.2",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.3.4",
+      "onFail": "download"
+    },
+    "runtime": {
+      "name": "node",
+      "version": "24.24.0",
+      "onFail": "download"
+    }
+  }
+}

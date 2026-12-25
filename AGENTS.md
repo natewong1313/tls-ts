@@ -1,0 +1,82 @@
+# Working on tls-ts
+
+A TLS 1.3 server handshake in TypeScript on Effect, for callers that own a QUIC transport. It consumes
+complete TLS handshake messages, including their four-byte headers, and returns the server's flight and
+the traffic secrets. It is not a TLS record layer and does not implement TCP.
+
+## Start here
+
+- Apply [code style](dev-tooling/agent-docs/code-style.md) to every TypeScript change. It carries the
+  type, Effect, error, and test rules; read it before adding a module, an error, or a capability.
+- Read [comments](dev-tooling/agent-docs/comments.md) before writing or changing a comment. Comments do
+  not go inside blocks; split the code into named functions instead.
+- Before you decide how a piece of TLS works here — a new protocol feature, a public name or signature,
+  a default, limit or timeout, or what to do with a malformed or unexpected message — apply the
+  `compare-tls` skill. It checks the choice against the RFC text and rustls, and brings the ones that
+  come down to taste to the user. Do this while planning, before writing the code.
+  [TLS decisions](dev-tooling/agent-docs/tls-decisions.md) holds what is already settled.
+- After a change that uses Effect, apply the `review-effect` skill; after a change to what the protocol
+  code accepts, rejects or sends, or to a test or comment that cites an RFC, apply `review-tls`.
+- Do these reviews, and run `vp run verify`, before calling the work done.
+- `dev-tooling/reference-repos/` is gitignored, so a plain `rg` finds nothing there and reports no
+  error. Use `rg --no-ignore` or `grep -r`.
+- Protocol questions resolve against the RFC the comment cites (8446 for TLS 1.3, 8448 for the test
+  vectors, 9001 for QUIC's use of TLS), not against the nearest existing code or test.
+  [TLS references](dev-tooling/agent-docs/tls-references.md) lists, by topic, where the RFC text and
+  rustls are. Where the RFC leaves a choice, use `compare-tls`.
+
+## Where things live
+
+| Change                                       | Files                                      |
+| -------------------------------------------- | ------------------------------------------ |
+| Handshake framing, `TlsReader`, byte writers | `src/wire.ts`                              |
+| ClientHello parsing, extension selection     | `src/hello.ts`                             |
+| Key schedule, transcript hash, Finished MAC  | `src/schedule.ts`                          |
+| Server flight assembly, `accept`, `finish`   | `src/accept.ts`                            |
+| Certificate chain, CertificateVerify signing | `src/server-identity.ts`                   |
+| Startup credential checks                    | `src/credentials.ts`                       |
+| Alerts, QUIC protocol violations             | `src/errors.ts`                            |
+| One client Finished                          | `src/gate.ts`                              |
+| Signature schemes                            | `src/signature-scheme.ts`                  |
+| Named groups and key shares                  | `src/named-group.ts`                       |
+| Cryptography layer                           | `src/tls-layer.ts`                         |
+| What a caller may import                     | `src/index.ts`                             |
+| Test fixtures, independent encoders          | `src/testing/`                             |
+| Property generators, `checkProperty`         | `src/testing/arbitraries.ts`               |
+| What works, and what does not                | `docs/progress.md`                         |
+| Comparison with rustls                       | `docs/comparison.md`                       |
+| Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)   |
+| Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md` |
+| Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`  |
+| Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`             |
+| Agent tool config, root dot-directories      | `dev-tooling/agent-config/` (symlinked)    |
+| Skills, shared by every agent tool           | `.agents/skills/`                          |
+| What CI runs                                 | `.github/workflows/verify.yml`             |
+
+## Local rules
+
+- The caller owns CRYPTO reassembly, input limits, packet protection, retransmission, transport
+  parameter validation, and connection lifetime. This package owns one handshake.
+- The package has no I/O and no ambient state: bytes in, `Result` or `Effect` out.
+- Secret key material is `Redacted.Redacted`, and no error carries it. An alert description must be one
+  the RFC names, because QUIC sends it to the peer.
+- `testing/` holds fixtures for tests only, and only a `*.test.ts` file imports it.
+- A parser change lands with its property suite against an encoder written separately from the parser.
+- Effect rules come from `@effect/tsgo` and repo rules from `dev-tooling/oxlint/plugin.ts`; a repo rule
+  lands with a failing fixture in `dev-tooling/oxlint/plugin.test.ts`, and a `// oxlint-disable-next-line`
+  names why the rule does not apply.
+
+## Commands
+
+| Command               | Use                                                  |
+| --------------------- | ---------------------------------------------------- |
+| `vp run check`        | Format, lint, and type check, with the Effect rules  |
+| `vp run lint`         | Lint alone, when a fix does not need types           |
+| `vp test`             | All suites                                           |
+| `vp test run <file>`  | One suite                                            |
+| `vp run verify`       | Everything CI runs: check, then all suites           |
+| `vp run setup-agents` | Relink agent config, and fetch the pinned references |
+
+`vp run check` and `vp run lint` go through `effect-tsgo`, which loads the patched Oxlint that
+provides the `effecttsgo/*` rules. Plain `vp check` fails with `Unknown plugin: 'effecttsgo'`, so use
+the scripts.
