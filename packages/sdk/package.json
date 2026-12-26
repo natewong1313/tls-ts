@@ -1,5 +1,5 @@
 {
-  "name": "@natewong1313/tls-ts-native",
+  "name": "@natewong1313/tls-ts",
   "version": "0.0.0",
   "private": true,
   "description": "The plain TypeScript API of tls-ts, for callers that do not use Effect.",

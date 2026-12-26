@@ -1,4 +1,4 @@
-// traits-ignore-file tagged-union-construction: The native entry's declarations must not reference Effect, so its tags are plain literal fields.
+// traits-ignore-file flat-tag-over-variant-guards: Native events and errors carry no `_tag`. Callers tell events apart by their fields and errors by `instanceof`.
 import { Data, Effect, ManagedRuntime, Option, Redacted, Schema } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
@@ -55,7 +55,6 @@ export interface TrafficSecrets {
 
 /** The HelloRetryRequest, and the transport parameters of the ClientHello it answers. */
 export interface InitialEvent {
-  readonly _tag: "Initial";
   /** The HelloRetryRequest message, to send in Initial packets. */
   readonly initial: Uint8Array;
   /**
@@ -68,7 +67,6 @@ export interface InitialEvent {
 
 /** The server's answer to a ClientHello it can proceed with. */
 export interface ServerFlightEvent {
-  readonly _tag: "ServerFlight";
   /** ServerHello, to send in Initial packets. */
   readonly initial: Uint8Array;
   /** EncryptedExtensions through Finished, to send in Handshake packets. */
@@ -88,12 +86,16 @@ export interface ServerFlightEvent {
 
 /** The handshake is complete, and the client's 1-RTT secret is ready. */
 export interface CompleteEvent {
-  readonly _tag: "Complete";
   /** Protects 1-RTT packets the client sends. */
   readonly clientApplicationSecret: Secret<Uint8Array>;
 }
 
-/** One handshake step's result: bytes to send, or a secret to keep. */
+/**
+ * One handshake step's result: bytes to send, or a secret to keep.
+ *
+ * Only a `ServerFlightEvent` has `handshake`, and only a `CompleteEvent` has
+ * `clientApplicationSecret`, so `"handshake" in event` narrows the type.
+ */
 export type ConnectionEvent = InitialEvent | ServerFlightEvent | CompleteEvent;
 
 /** What a caller chooses about a server, for all its connections. */
@@ -132,8 +134,6 @@ export interface ServerIdentity {
  * QUIC closes with 0x100 plus `description` (RFC 9001 §4.8).
  */
 export class TlsAlert extends Error {
-  readonly _tag = "TlsAlert";
-
   /** The alert description (RFC 8446 §6). */
   readonly description: number;
 
@@ -150,8 +150,6 @@ export class TlsAlert extends Error {
  * QUIC closes with PROTOCOL_VIOLATION.
  */
 export class QuicProtocolViolation extends Error {
-  readonly _tag = "QuicProtocolViolation";
-
   constructor(message: string) {
     super(message);
     this.name = "QuicProtocolViolation";
@@ -164,8 +162,6 @@ export class QuicProtocolViolation extends Error {
  * Invalid credentials are startup failures.
  */
 export class InvalidServerIdentity extends Error {
-  readonly _tag = "InvalidServerIdentity";
-
   constructor(message: string) {
     super(message);
     this.name = "InvalidServerIdentity";
@@ -288,7 +284,6 @@ const EffectEvent = Data.taggedEnum<EffectConnectionEvent>();
 const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
   EffectEvent.$match(event, {
     Initial: ({ initial, peerTransportParameters }): InitialEvent => ({
-      _tag: "Initial",
       initial,
       peerTransportParameters,
     }),
@@ -300,7 +295,6 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       handshakeSecrets,
       serverApplicationSecret,
     }): ServerFlightEvent => ({
-      _tag: "ServerFlight",
       initial,
       handshake,
       protocol,
@@ -309,7 +303,6 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       serverApplicationSecret: new Secret<Uint8Array>(Redacted.value(serverApplicationSecret)),
     }),
     Complete: ({ clientApplicationSecret }): CompleteEvent => ({
-      _tag: "Complete",
       clientApplicationSecret: new Secret<Uint8Array>(Redacted.value(clientApplicationSecret)),
     }),
   });
@@ -351,6 +344,8 @@ export const createServerConnection = (
         connection.read(completeMessage).pipe(
           Effect.catchTags({
             TlsAlert: (error) => Effect.fail(new TlsAlert(error.description, error.message)),
+            // This failure only becomes the promise's rejection, where native callers use `instanceof`.
+            // oxlint-disable-next-line effecttsgo/global-error-in-effect-failure
             QuicProtocolViolation: (error) => Effect.fail(new QuicProtocolViolation(error.message)),
           }),
         ),

@@ -54,7 +54,8 @@ for (const entry of cases) {
     await expect(invalid).rejects.toBeInstanceOf(TlsAlert);
     await expect(invalid).rejects.toMatchObject({ description: 10 });
     const [event] = connection.output();
-    if (event?._tag !== "ServerFlight") throw new Error("Expected a server flight.");
+    if (event === undefined || !("handshake" in event))
+      throw new Error("Expected a server flight.");
     expect(event.protocol).toEqual(h3);
     expect(event.peerTransportParameters).toEqual(Uint8Array.of(7));
     expect(event.handshakeSecrets.value().client).toHaveLength(32);

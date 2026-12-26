@@ -24,8 +24,9 @@ and promises, and the package installs Effect for them.
 
 **Decision:** `createServerConnection(identity, transportParameters)` returns a connection directly. The
 caller passes each complete handshake message to `connection.read(message)` and drains
-`connection.output` for tagged events. The connection tracks the retry itself and exposes no
-continuation, as rustls's QUIC connection does.
+`connection.output` for events. Effect SDK events are tagged. Native events and errors carry no
+`_tag`, so native callers narrow events by field and errors with `instanceof`. The connection tracks
+the retry itself and exposes no continuation, as rustls's QUIC connection does.
 **Why:** the caller feeds messages without having to understand the retry sequence.
 **Rejected:** an explicit `retry.resume` continuation returned to the caller, which asks the caller to
 hold and resume handshake state. Also rejected a separate retry entrypoint such as `acceptRetry`, which
