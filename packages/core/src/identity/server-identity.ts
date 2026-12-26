@@ -1,11 +1,10 @@
 import { Effect } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
-import { snapshot } from "./bytes";
+import { InvalidServerIdentity } from "../errors";
+import { HandshakeType } from "../wire/codes";
+import { join, message, snapshot, u16, vector } from "../wire/writer";
 import { validateCredentials } from "./credentials";
-import { InvalidServerIdentity } from "./errors";
-import type { ServerPreferences } from "./negotiation";
 import { SIGNATURE_SCHEMES, type ServerKeyAlgorithm } from "./signature-scheme";
-import { HandshakeType, join, message, u16, vector } from "./wire";
 
 /** What a caller chooses about a server, for all its connections. */
 export interface ServerIdentityOptions {
@@ -21,7 +20,11 @@ export interface ServerIdentityOptions {
 }
 
 /** What a handshake uses of a checked server configuration. */
-export interface SigningIdentity extends ServerPreferences {
+export interface SigningIdentity {
+  /** ALPN names in order of preference. */
+  readonly protocols: readonly Uint8Array[];
+  /** The one signature scheme the private key can sign with. */
+  readonly signatureScheme: number;
   /** The encoded Certificate message. */
   readonly certificate: Uint8Array;
   /** Signs a transcript hash, and returns the encoded CertificateVerify message. */

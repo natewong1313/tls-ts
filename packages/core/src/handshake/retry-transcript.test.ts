@@ -1,10 +1,9 @@
 import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import { expect } from "vite-plus/test";
-import { tlsLayer } from "./index";
-import { retryTranscript } from "./retry-transcript";
-import { hash } from "./schedule";
-import { join } from "./wire";
+import { tlsLayer } from "../index";
+import { hash, retryTranscript } from "./schedule";
+import { join } from "../wire/writer";
 
 const hex = (bytes: string) =>
   Uint8Array.from(bytes.replaceAll(/\s/gu, "").match(/../gu) ?? [], (x) => Number.parseInt(x, 16));

@@ -16,6 +16,12 @@ const tester = new RuleTester({ languageOptions: { parserOptions: { lang: "ts" }
 
 const HELLO = "src/hello.ts";
 
+/** A module in each layer, named the way the tree names it. */
+const WIRE = "packages/core/src/wire/reader.ts";
+const IDENTITY = "packages/core/src/identity/credentials.ts";
+const HANDSHAKE = "packages/core/src/handshake/schedule.ts";
+const CONNECTION = "packages/core/src/connection.ts";
+
 /** Runs a rule from the plugin, so a rename breaks the test at compile time. */
 const run = (name: keyof typeof plugin.rules, tests: Parameters<RuleTester["run"]>[2]) => {
   const rule = plugin.rules[name];
@@ -66,6 +72,87 @@ describe("testing-is-test-only", () => {
         code: 'import "./testing";',
         filename: HELLO,
         errors: [{ messageId: "testOnly" }],
+      },
+    ],
+  });
+});
+
+describe("import-direction", () => {
+  run("import-direction", {
+    valid: [
+      {
+        name: "allows wire to import the shared errors",
+        code: 'import { malformed } from "../errors";',
+        filename: WIRE,
+      },
+      { code: 'import type { Width } from "./codes";', filename: WIRE },
+      {
+        name: "allows identity to import wire",
+        code: 'import { join } from "../wire/writer";',
+        filename: IDENTITY,
+      },
+      { code: 'import type { ServerKeyAlgorithm } from "./signature-scheme";', filename: IDENTITY },
+      {
+        name: "allows handshake to import identity and wire",
+        code: 'import type { SigningIdentity } from "../identity/server-identity";',
+        filename: HANDSHAKE,
+      },
+      { code: 'import { HandshakeType } from "../wire/codes";', filename: HANDSHAKE },
+      { code: 'import { Alert } from "../errors";', filename: HANDSHAKE },
+      {
+        name: "allows a top-level module to drive every layer",
+        code: 'import { buildFlight } from "./handshake/server-flight";',
+        filename: CONNECTION,
+      },
+      {
+        name: "exempts a test beside its module",
+        code: 'import { createServerConnection } from "../connection";',
+        filename: "packages/core/src/handshake/schedule.test.ts",
+      },
+      {
+        name: "allows a package",
+        code: 'import { Result } from "effect";',
+        filename: WIRE,
+      },
+      {
+        name: "ignores a file outside core",
+        code: 'import { hash } from "../../core/src/handshake/schedule";',
+        filename: "packages/sdk/src/index.ts",
+      },
+    ],
+    invalid: [
+      {
+        name: "rejects wire importing handshake",
+        code: 'import { parseOpening } from "../handshake/negotiation";',
+        filename: WIRE,
+        errors: [{ messageId: "direction" }],
+      },
+      {
+        code: 'import { validateCredentials } from "../identity/credentials";',
+        filename: WIRE,
+        errors: [{ messageId: "direction" }],
+      },
+      {
+        name: "rejects a type-only import the same way",
+        code: 'import type { ServerPreferences } from "../handshake/negotiation";',
+        filename: IDENTITY,
+        errors: [{ messageId: "direction" }],
+      },
+      {
+        name: "rejects a layer importing the module that drives it",
+        code: 'import { createServerConnection } from "../connection";',
+        filename: HANDSHAKE,
+        errors: [{ messageId: "direction" }],
+      },
+      {
+        code: 'export * from "../index";',
+        filename: HANDSHAKE,
+        errors: [{ messageId: "direction" }],
+      },
+      {
+        code: 'export const load = () => import("../handshake/schedule");',
+        filename: IDENTITY,
+        errors: [{ messageId: "direction" }],
       },
     ],
   });

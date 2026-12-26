@@ -1,6 +1,8 @@
 import { Result } from "effect";
 import { expect, it } from "vite-plus/test";
-import { HandshakeType, readMessage, vector } from "./wire";
+import { HandshakeType } from "./codes";
+import { readMessage } from "./reader";
+import { vector } from "./writer";
 
 it("reads a message only when its type and length match the input", () => {
   for (const type of [1, 2]) {

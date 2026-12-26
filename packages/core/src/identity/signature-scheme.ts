@@ -1,5 +1,5 @@
 import type { Signature } from "effect/crypto";
-import { join, vector } from "./wire";
+import { join, vector } from "../wire/writer";
 
 /**
  * The key types a server may sign with.

@@ -1,5 +1,4 @@
 import { Bytes, Data, Result } from "effect";
-import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
 import {
   Alert,
   type HandshakeError,
@@ -7,16 +6,17 @@ import {
   QuicProtocolViolation,
   refuse,
   type TlsAlert,
-} from "./errors";
-import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+} from "../errors";
 import {
   ExtensionType,
   LEGACY_VERSION,
   NULL_COMPRESSION,
   TLS_1_3,
   TLS_AES_128_GCM_SHA256,
-  TlsReader,
-} from "./wire";
+} from "../wire/codes";
+import { TlsReader } from "../wire/reader";
+import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
+import { NAMED_GROUPS, type NamedGroup } from "./named-group";
 
 /** What the server brings to a negotiation. */
 export interface ServerPreferences {

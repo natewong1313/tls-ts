@@ -1,7 +1,7 @@
 import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import { expect } from "vite-plus/test";
-import { tlsLayer } from "./index";
+import { tlsLayer } from "../index";
 import { handshakeKeys, clientVerifier } from "./schedule";
 const hex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (x) => Number.parseInt(x, 16));
 it.effect(

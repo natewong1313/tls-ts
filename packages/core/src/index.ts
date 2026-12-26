@@ -16,6 +16,6 @@ export {
   makeServerIdentity,
   type ServerIdentity,
   type ServerIdentityOptions,
-} from "./server-identity";
-export type { ServerKeyAlgorithm } from "./signature-scheme";
+} from "./identity/server-identity";
+export type { ServerKeyAlgorithm } from "./identity/signature-scheme";
 export { type TlsCrypto, tlsLayer } from "./tls-layer";

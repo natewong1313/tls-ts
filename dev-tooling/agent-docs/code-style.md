@@ -90,6 +90,10 @@ One file per capability, named for the capability. `tls-layer.ts` is the whole c
 cryptography a handshake needs, on the runtime's WebCrypto. A caller provides `tlsLayer` once at its
 composition root, and the package never provides a layer itself.
 
+`packages/core/src` groups its modules into `wire/` for the bytes, `identity/` for the keys, and
+`handshake/` for the protocol. A folder imports only from the folders below it and `errors.ts`, and
+`tls/import-direction` fails the import that reaches upward.
+
 A capability the platform supplies comes from `effect/crypto`: `Digest`, `KeyAgreement`, `Mac`,
 `SecureRandom` and `Signature` stay in the requirement channel until the caller provides them. A
 function states the requirement it uses, as `PendingFinished.verify` states `Mac.Mac`.
@@ -150,9 +154,10 @@ reported once, by Oxlint.
 
 **The repo rules** in `dev-tooling/oxlint/plugin.ts` check leading comments on `Option.getOrThrow`,
 matching exported type aliases for known schema constructors, that only a `*.test.ts` file imports
-`testing/`, and where comments go and how JSDoc is laid out. Reviewers still check indirect
-dependencies and the invariant each comment explains. Add a failing fixture in
-`dev-tooling/oxlint/plugin.test.ts` with each new rule.
+`testing/`, that `wire/`, `identity/` and `handshake/` import only from below them, and where
+comments go and how JSDoc is laid out. Reviewers still check indirect dependencies and the invariant
+each comment explains. Add a failing fixture in `dev-tooling/oxlint/plugin.test.ts` with each new
+rule.
 
 **A disable comment is a claim, not a silence.** `// oxlint-disable-next-line <rule>` carries a
 comment naming why the rule does not apply.

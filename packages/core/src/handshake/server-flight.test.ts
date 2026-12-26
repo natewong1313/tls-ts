@@ -2,11 +2,11 @@ import { it } from "@effect/vitest";
 import { Cause, Effect, Layer, Logger, Redacted, Result } from "effect";
 import { CryptoError, KeyAgreement, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
-import { ConnectionEvent, makeServerIdentity, tlsLayer } from "./index";
+import { ConnectionEvent, makeServerIdentity, tlsLayer } from "../index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
-import { openConnection } from "./testing/connection";
-import { ed25519Credentials, p256Credentials, rsaCredentials } from "./testing/credentials";
-import { encode, fields, frame, h2, h3, list } from "./testing/client-hello";
+import { openConnection } from "../testing/connection";
+import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
+import { encode, fields, frame, h2, h3, list } from "../testing/client-hello";
 
 const setup = Effect.fnUntraced(function* (group: number) {
   const agreement = yield* KeyAgreement.KeyAgreement;

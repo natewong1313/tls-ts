@@ -29,38 +29,40 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 ## Where things live
 
-| Change                                       | Files                                      |
-| -------------------------------------------- | ------------------------------------------ |
-| One server handshake, its states and events  | `packages/core/src/connection.ts`          |
-| Handshake framing, `TlsReader`, byte writers | `packages/core/src/wire.ts`                |
-| ClientHello parsing                          | `packages/core/src/client-hello.ts`        |
-| Version, suite, ALPN and key share choice    | `packages/core/src/negotiation.ts`         |
-| The ClientHello after a HelloRetryRequest    | `packages/core/src/hello-retry.ts`         |
-| Key schedule, transcript hash, Finished MAC  | `packages/core/src/schedule.ts`            |
-| ServerHello, HelloRetryRequest, the flight   | `packages/core/src/server-flight.ts`       |
-| Certificate chain, CertificateVerify signing | `packages/core/src/server-identity.ts`     |
-| Startup credential checks                    | `packages/core/src/credentials.ts`         |
-| Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`              |
-| Signature schemes                            | `packages/core/src/signature-scheme.ts`    |
-| Named groups and key shares                  | `packages/core/src/named-group.ts`         |
-| Cryptography layer                           | `packages/core/src/tls-layer.ts`           |
-| Shared handshake API                         | `packages/core/src/index.ts`               |
-| Effect API                                   | `packages/effect-sdk/src/index.ts`         |
-| Test fixtures, independent encoders          | `packages/core/src/testing/`               |
-| Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts` |
-| Native TypeScript API                        | `packages/sdk/src/index.ts`                |
-| The private handshake package                | `packages/core/package.json`               |
-| What works, and what does not                | `docs/progress.md`                         |
-| Comparison with rustls                       | `docs/comparison.md`                       |
-| Cutting a release, npm trusted publishing    | `docs/release.md`                          |
-| Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)   |
-| Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md` |
-| Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`  |
-| Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`             |
-| pi config, MCP servers                       | `.pi/`                                     |
-| Skills                                       | `.agents/skills/`                          |
-| What the published tarball must do           | `dev-tooling/package-check/`               |
-| What CI runs                                 | `.github/workflows/verify.yml`             |
+| Change                                       | Files                                            |
+| -------------------------------------------- | ------------------------------------------------ |
+| One server handshake, its states and events  | `packages/core/src/connection.ts`                |
+| Protocol codes, `Width`                      | `packages/core/src/wire/codes.ts`                |
+| Handshake framing, `TlsReader`               | `packages/core/src/wire/reader.ts`               |
+| Byte writers, `snapshot`                     | `packages/core/src/wire/writer.ts`               |
+| ClientHello parsing                          | `packages/core/src/handshake/client-hello.ts`    |
+| Version, suite, ALPN and key share choice    | `packages/core/src/handshake/negotiation.ts`     |
+| The ClientHello after a HelloRetryRequest    | `packages/core/src/handshake/hello-retry.ts`     |
+| Key schedule, transcript hash, Finished MAC  | `packages/core/src/handshake/schedule.ts`        |
+| ServerHello, HelloRetryRequest, the flight   | `packages/core/src/handshake/server-flight.ts`   |
+| Certificate chain, CertificateVerify signing | `packages/core/src/identity/server-identity.ts`  |
+| Startup credential checks                    | `packages/core/src/identity/credentials.ts`      |
+| Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`                    |
+| Signature schemes                            | `packages/core/src/identity/signature-scheme.ts` |
+| Named groups and key shares                  | `packages/core/src/handshake/named-group.ts`     |
+| Cryptography layer                           | `packages/core/src/tls-layer.ts`                 |
+| Shared handshake API                         | `packages/core/src/index.ts`                     |
+| Effect API                                   | `packages/effect-sdk/src/index.ts`               |
+| Test fixtures, independent encoders          | `packages/core/src/testing/`                     |
+| Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts`       |
+| Native TypeScript API                        | `packages/sdk/src/index.ts`                      |
+| The private handshake package                | `packages/core/package.json`                     |
+| What works, and what does not                | `docs/progress.md`                               |
+| Comparison with rustls                       | `docs/comparison.md`                             |
+| Cutting a release, npm trusted publishing    | `docs/release.md`                                |
+| Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)         |
+| Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md`       |
+| Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`        |
+| Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`                   |
+| pi config, MCP servers                       | `.pi/`                                           |
+| Skills                                       | `.agents/skills/`                                |
+| What the published tarball must do           | `dev-tooling/package-check/`                     |
+| What CI runs                                 | `.github/workflows/verify.yml`                   |
 
 ## Local rules
 
@@ -70,6 +72,9 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 - Secret key material is `Redacted.Redacted`, and no error carries it. An alert description must be one
   the RFC names, because QUIC sends it to the peer.
 - `testing/` holds fixtures for tests only, and only a `*.test.ts` file imports it.
+- `packages/core/src` points one way: `wire/` imports `errors.ts`, `identity/` imports `wire/`, and
+  `handshake/` imports `identity/` and `wire/`. Only `connection.ts` imports every layer, and
+  `tls/import-direction` fails a module that reaches upward.
 - A parser change lands with its property suite against an encoder written separately from the parser.
 - Effect rules come from `@effect/tsgo` and repo rules from `dev-tooling/oxlint/plugin.ts`; a repo rule
   lands with a failing fixture in `dev-tooling/oxlint/plugin.test.ts`, and a `// oxlint-disable-next-line`

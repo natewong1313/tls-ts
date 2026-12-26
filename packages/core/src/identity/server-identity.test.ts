@@ -2,10 +2,10 @@ import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import { Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
-import { InvalidServerIdentity, makeServerIdentity, tlsLayer } from "./index";
+import { InvalidServerIdentity, makeServerIdentity, tlsLayer } from "../index";
 import { signingIdentity } from "./server-identity";
-import { h3 } from "./testing/client-hello";
-import { ed25519Credentials } from "./testing/credentials";
+import { h3 } from "../testing/client-hello";
+import { ed25519Credentials } from "../testing/credentials";
 
 const options = Effect.map(
   ed25519Credentials,

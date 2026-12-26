@@ -1,6 +1,8 @@
 import { Bytes, Result } from "effect";
+import { type HandshakeError, illegal, type TlsAlert } from "../errors";
+import { ExtensionType } from "../wire/codes";
+import { type Field, TlsReader } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello } from "./client-hello";
-import { type HandshakeError, illegal, type TlsAlert } from "./errors";
 import type { NamedGroup } from "./named-group";
 import {
   type ReadyFields,
@@ -9,7 +11,6 @@ import {
   type ServerPreferences,
   shareFor,
 } from "./negotiation";
-import { ExtensionType, type Field, TlsReader } from "./wire";
 
 /** `early_data`, which a retried ClientHello must drop and must never add (RFC 8446 §4.1.2). */
 const EARLY_DATA = 42;

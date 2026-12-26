@@ -1,7 +1,7 @@
 import { Effect, Option, Redacted } from "effect";
 import { KeyAgreement, KeyFormat } from "effect/crypto";
 import { expect, it } from "vite-plus/test";
-import { hash, handshakeKeys, serverFinished } from "../../core/src/schedule";
+import { hash, handshakeKeys, serverFinished } from "../../core/src/handshake/schedule";
 import {
   type ClientHelloFields,
   clientHello,

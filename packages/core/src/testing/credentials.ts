@@ -23,8 +23,8 @@ import {
 } from "@peculiar/asn1-x509";
 import { Effect } from "effect";
 import { Digest, KeyFormat, Signature } from "effect/crypto";
-import type { ServerIdentityOptions } from "../server-identity";
-import type { ServerKeyAlgorithm } from "../signature-scheme";
+import type { ServerIdentityOptions } from "../identity/server-identity";
+import type { ServerKeyAlgorithm } from "../identity/signature-scheme";
 
 const name = (commonName: string) =>
   new Name([

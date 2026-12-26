@@ -14,13 +14,13 @@ import {
   id_kp_serverAuth,
   anyExtendedKeyUsage,
 } from "@peculiar/asn1-x509";
-import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
+import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { Arbitrary, Effect, Option } from "effect";
 import { Digest, KeyFormat, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
-import { makeServerIdentity, tlsLayer } from "./index";
-import { ed25519Credentials, p256Credentials, rsaCredentials } from "./testing/credentials";
-import { h3 } from "./testing/client-hello";
+import { makeServerIdentity, tlsLayer } from "../index";
+import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
+import { h3 } from "../testing/client-hello";
 
 type Options = Parameters<typeof makeServerIdentity>[0];
 const check = (

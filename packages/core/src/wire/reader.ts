@@ -1,72 +1,11 @@
-import { Bytes, Result } from "effect";
-import { Alert, malformed, refuse, type TlsAlert } from "./errors";
-
-/** The handshake messages of a server without client certificates or tickets (RFC 8446 §4). */
-export const HandshakeType = {
-  ClientHello: 1,
-  ServerHello: 2,
-  EncryptedExtensions: 8,
-  Certificate: 11,
-  CertificateVerify: 15,
-  Finished: 20,
-  MessageHash: 254,
-} as const;
-
-type HandshakeType = (typeof HandshakeType)[keyof typeof HandshakeType];
-
-/** The extensions this server reads or writes (RFC 8446 §4.2, RFC 9001 §8.2). */
-export const ExtensionType = {
-  SupportedGroups: 10,
-  SignatureAlgorithms: 13,
-  Alpn: 16,
-  PreSharedKey: 41,
-  SupportedVersions: 43,
-  PskKeyExchangeModes: 45,
-  KeyShare: 51,
-  QuicTransportParameters: 57,
-} as const;
-
-type ExtensionType = (typeof ExtensionType)[keyof typeof ExtensionType];
-
-/** What TLS 1.3 puts in the version fields that middleboxes read (RFC 8446 §4.1.2). */
-export const LEGACY_VERSION = 0x0303;
-export const TLS_1_3 = 0x0304;
-export const TLS_AES_128_GCM_SHA256 = 0x1301;
-export const NULL_COMPRESSION = 0;
+import { Result } from "effect";
+import { Alert, malformed, refuse, type TlsAlert } from "../errors";
+import type { HandshakeType, Width } from "./codes";
 
 const HEADER_LENGTH = 4;
 
 /** The longest vector a 3-byte prefix can hold. */
 const MAX_LENGTH = 0xffffff;
-
-type Width = 1 | 2 | 3;
-
-export const join = (...parts: readonly Uint8Array[]) => Bytes.concat(parts);
-
-export const u16 = (value: number) => Uint8Array.of(value >> 8, value);
-
-/**
- * Writes the parts after a prefix that holds their total length.
- *
- * @param width - Bytes in the prefix.
- * @throws `RangeError` when the length does not fit the prefix. Only the server's own configuration
- * can be that long, so it is a bug in the caller.
- */
-export const vector = (width: Width, ...parts: readonly Uint8Array[]) => {
-  const content = join(...parts);
-  const size = content.length;
-  if (size >= 256 ** width) {
-    throw new RangeError(`${size} bytes do not fit a TLS vector with a ${width}-byte length.`);
-  }
-  return join(Uint8Array.of(size >> 16, size >> 8, size).subarray(3 - width), content);
-};
-
-/** Writes a handshake message with its 4-byte header (RFC 8446 §4). */
-export const message = (type: HandshakeType, ...parts: readonly Uint8Array[]) =>
-  join(Uint8Array.of(type), vector(3, ...parts));
-
-export const extension = (type: ExtensionType, ...parts: readonly Uint8Array[]) =>
-  join(u16(type), vector(2, ...parts));
 
 /** Part of a handshake message, whose bytes share the message. */
 export interface Field {

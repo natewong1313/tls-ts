@@ -1,18 +1,23 @@
 import { Data, Effect, Redacted, Result, Semaphore } from "effect";
-import { snapshot } from "./bytes";
 import { Alert, alert, cryptographyFailed, type HandshakeError } from "./errors";
 import {
   buildFlight,
   helloRetryRequest,
   type PendingFinished,
   type ServerFlight,
-} from "./server-flight";
-import { parseSecondHello } from "./hello-retry";
-import { parseOpening, type ReadyFields, type RetryFields } from "./negotiation";
-import { retryTranscript } from "./retry-transcript";
-import { type ServerIdentity, type SigningIdentity, signingIdentity } from "./server-identity";
+} from "./handshake/server-flight";
+import { parseSecondHello } from "./handshake/hello-retry";
+import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
+import { retryTranscript } from "./handshake/schedule";
+import {
+  type ServerIdentity,
+  type SigningIdentity,
+  signingIdentity,
+} from "./identity/server-identity";
 import type { TlsCrypto } from "./tls-layer";
-import { HandshakeType, readMessage } from "./wire";
+import { HandshakeType } from "./wire/codes";
+import { readMessage } from "./wire/reader";
+import { snapshot } from "./wire/writer";
 
 /** What an `Initial` event carries. */
 interface InitialFields {
