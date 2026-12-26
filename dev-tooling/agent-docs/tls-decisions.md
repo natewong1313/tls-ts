@@ -12,6 +12,14 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## How callers choose an SDK (2026-12-25)
+
+**Decision:** Publish one package. Import the native TypeScript API from `@natewong1313/tls-ts`
+and the Effect API from `@natewong1313/tls-ts/effect`.
+**Why:** Both APIs share the safety checks in the Effect core. Native callers work with plain values
+and promises, and the package installs Effect for them.
+**Rejected:** Removing Effect from the core or asking native callers to supply it as a peer dependency.
+
 ## How a caller drives a handshake that may need HelloRetryRequest (2026-12-25)
 
 **Decision:** `createServerConnection(identity, transportParameters)` returns a connection directly. The

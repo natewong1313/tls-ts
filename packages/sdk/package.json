@@ -1,0 +1,18 @@
+{
+  "name": "@natewong1313/tls-ts-native",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The plain TypeScript API of tls-ts, for callers that do not use Effect.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@natewong1313/tls-ts-effect-sdk": "workspace:*",
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "vite-plus": "catalog:"
+  }
+}

@@ -42,10 +42,11 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | Signature schemes                            | `packages/core/src/signature-scheme.ts`    |
 | Named groups and key shares                  | `packages/core/src/named-group.ts`         |
 | Cryptography layer                           | `packages/core/src/tls-layer.ts`           |
-| What a caller may import                     | `packages/core/src/index.ts`               |
+| Shared handshake API                         | `packages/core/src/index.ts`               |
+| Effect API                                   | `packages/effect-sdk/src/index.ts`         |
 | Test fixtures, independent encoders          | `packages/core/src/testing/`               |
 | Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts` |
-| Root forwarding barrel, for now              | `src/index.ts`                             |
+| Native TypeScript API                        | `packages/sdk/src/index.ts`                |
 | The private handshake package                | `packages/core/package.json`               |
 | What works, and what does not                | `docs/progress.md`                         |
 | Comparison with rustls                       | `docs/comparison.md`                       |
