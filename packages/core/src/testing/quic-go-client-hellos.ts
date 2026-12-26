@@ -1,6 +1,6 @@
 /**
- * The ClientHello each real quic-go client sent, printed from the datagrams that quic-ts captured
- * with quic-go v0.67.0.
+ * The ClientHello each real quic-go client sent, printed from the datagrams captured with
+ * quic-go v0.67.0.
  *
  * Each Initial packet was decrypted and its CRYPTO frames reassembled before printing, so these are
  * complete handshake messages with their four-byte headers, as a connection reads them. quic-go splits

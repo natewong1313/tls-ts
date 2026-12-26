@@ -2,8 +2,7 @@
 
 [tls-ts](../README.md) can complete a certificate-based TLS 1.3 handshake for QUIC, including a
 HelloRetryRequest when the client’s first ClientHello lists a supported group without a usable share.
-The QUIC connection in quic-ts still needs to drive that handshake. See [progress.md](progress.md) for
-integration and testing work.
+See [progress.md](progress.md) for handshake coverage and interoperability tests.
 
 This comparison uses rustls revision `e3b09ee`. The rustls column includes optional features
 and algorithms available with the AWS-LC provider. A check mark means the feature is supported
