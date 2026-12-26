@@ -47,7 +47,9 @@
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",
     "test": "vp test",
-    "verify": "vp run check && vp test run",
+    "example:basic": "vp pack && node examples/basic/index.ts",
+    "example:basic-effect": "vp pack && node examples/basic-effect/index.ts",
+    "verify": "vp pack && vp run check && vp test run && node examples/basic/index.ts && node examples/basic-effect/index.ts",
     "prepublishOnly": "vp pack"
   },
   "dependencies": {
