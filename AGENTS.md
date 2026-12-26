@@ -56,6 +56,7 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`             |
 | Agent tool config, root dot-directories      | `dev-tooling/agent-config/` (symlinked)    |
 | Skills, shared by every agent tool           | `.agents/skills/`                          |
+| What the published tarball must do           | `dev-tooling/package-check/`               |
 | What CI runs                                 | `.github/workflows/verify.yml`             |
 
 ## Local rules

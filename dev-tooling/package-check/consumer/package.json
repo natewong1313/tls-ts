@@ -1,0 +1,5 @@
+{
+  "name": "tls-ts-consumer",
+  "private": true,
+  "type": "module"
+}
