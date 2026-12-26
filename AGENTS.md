@@ -50,6 +50,7 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | The private handshake package                | `packages/core/package.json`               |
 | What works, and what does not                | `docs/progress.md`                         |
 | Comparison with rustls                       | `docs/comparison.md`                       |
+| Cutting a release, npm trusted publishing    | `docs/release.md`                          |
 | Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)   |
 | Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md` |
 | Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`  |

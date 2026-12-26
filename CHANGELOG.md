@@ -1,7 +1,9 @@
 # Changelog
 
 The version flow is: edit this file, run `pnpm version <x.y.z>`, push the tag. The release workflow
-checks that the tag matches `package.json` and publishes with provenance.
+checks that the tag matches `package.json` and publishes with provenance. See
+[release.md](docs/release.md) for the npm settings that publish depends on and for what a failed
+publish means.
 
 ## 0.1.0
 
