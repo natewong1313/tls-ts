@@ -12,6 +12,79 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## Which ticket a server resumes with (2026-12-26)
+
+**Decision:** The cipher suite is chosen first, as it always is, and then the first identity in the
+client's order whose ticket this server can use. Usable means the ticket opens, its format version is
+one this server wrote, its state parses, its suite is the one just chosen, its hostname is the one the
+credentials matched, its PSK is the chosen suite's hash length, its lifetime has not passed, and the
+client offered `psk_dhe_ke`. Every other identity is skipped, and the handshake falls back to a full
+one.
+**Why:** RFC 8446 §4.2.11 tells implementors to negotiate the cipher suite first and then exclude
+incompatible PSKs, and to ignore unknown ones. Client order is what the client asked for and what
+rustls does (`rustls/src/server/tls13.rs:619`). Supervisor, delegated by the user.
+**Rejected:** trying identities in server order, which would need a preference the ticket does not
+carry; and `psk_ke`, which drops forward secrecy, so a client offering only that mode gets a full
+handshake.
+
+## Whether resumption needs the same cipher suite or the same hash (2026-12-26)
+
+**Decision:** The same cipher suite.
+**Why:** RFC 8446 §4.6.1 only requires the same KDF hash, so two suites could share a ticket. Requiring
+the suite keeps one rule for the client and the server, and rustls does the same
+(`rustls/src/server/mod.rs:164`), noting the RFCs underspecify the case. Supervisor, delegated by the
+user.
+**Rejected:** accepting any suite with the same hash, which would let a client resume
+AES-128-GCM into ChaCha20-Poly1305. No implementation read here does that.
+
+## How many identities one handshake tries to open (2026-12-26)
+
+**Decision:** Eight. Only the first eight identities are considered, and one whose length cannot be
+one this server sealed is skipped without decrypting.
+**Why:** Opening a ticket is the only expensive work a ClientHello can ask for, and RFC 8446 §4.2.11
+leaves the server free to ignore identities. Eight is a fixed bound a caller cannot raise, and a real
+client sends one or two. Supervisor, delegated by the user.
+**Rejected:** trying every identity, which lets one ClientHello spend unbounded AES-GCM work; and a
+caller setting, which no ticket format here needs.
+
+## Whether a ticket at exactly its lifetime still resumes (2026-12-26)
+
+**Decision:** Yes. A ticket is expired once the server's clock is past its issue time by more than its
+lifetime, and an issue time in the future counts as age zero.
+**Why:** RFC 8446 §4.2.11.1 forbids a client to use a ticket whose age is _greater_ than the lifetime,
+so an age equal to it is allowed. rustls compares the same way (`rustls/src/server/mod.rs:145`).
+Reading a future issue time as age zero keeps two servers whose clocks differ by a little from
+refusing each other's tickets. Supervisor, delegated by the user.
+**Rejected:** expiring at the lifetime itself, which refuses the last millisecond the client may use.
+
+## Whether the client's ticket age is checked for 1-RTT resumption (2026-12-26)
+
+**Decision:** No. `obfuscated_ticket_age` is parsed and otherwise ignored.
+**Why:** RFC 8446 §8.3 exists to bound 0-RTT replay, and this server accepts no early data. A wrong age
+is not a reason to refuse a 1-RTT resumption. Supervisor, delegated by the user.
+**Rejected:** rejecting a ticket whose age looks stale, which would refuse a resumption the RFC allows
+and rustls allows too (`rustls/src/server/tls13.rs:626` only records freshness for 0-RTT).
+
+## How long chained resumption may extend keying material (2026-12-26)
+
+**Decision:** Seven days from the full handshake that first derived it. The ticket seals that
+handshake's time and passes it on, and each new ticket's lifetime is cut to what is left of the seven
+days. Once nothing is left, the connection issues none.
+**Why:** RFC 8446 §4.6.1 RECOMMENDS a limit on the total lifetime of keying material extended through
+repeated resumption, and names the peer's certificate and the age of its CertificateVerify signature
+as the reasons. rustls does not carry the original time (`rustls/src/server/tls13.rs:1563`), so it
+leaves this to the caller. Supervisor, delegated by the user.
+**Rejected:** counting seven days per ticket, which would let a client chain resumptions forever.
+
+## How a caller turns on resumption (2026-12-26)
+
+**Decision:** The `tickets` connection option, which already made the server issue tickets, now also
+lets it accept them. Without it the server parses a `pre_shared_key` offer and answers with a full
+handshake.
+**Why:** A caller that hands over ticket keys and a lifetime has said it wants resumption, and a
+separate option would let one be set without the other. Supervisor, delegated by the user.
+**Rejected:** a second `resumption` option, which could be set with no keys to open a ticket.
+
 ## How many tickets a handshake sends (2026-12-26)
 
 **Decision:** Two by default, and a caller may ask for 1 to 8. `makeSessionTickets` refuses anything else

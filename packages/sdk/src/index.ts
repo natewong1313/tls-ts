@@ -93,6 +93,8 @@ export interface ServerFlightEvent {
   readonly handshakeSecrets: Secret<TrafficSecrets>;
   /** Protects 1-RTT packets the server sends. */
   readonly serverApplicationSecret: Secret<Uint8Array>;
+  /** Whether the client's PSK was accepted, so this flight carries no certificate (RFC 8446 §4.4.2). */
+  readonly resumed: boolean;
 }
 
 /** The handshake is complete, and the client's 1-RTT secret is ready. */
@@ -384,7 +386,7 @@ const coreIdentity = (identity: ServerIdentity) => {
 };
 
 /**
- * What a caller chooses about the tickets a server issues.
+ * What a caller chooses about the tickets a server issues and accepts.
  *
  * The server keeps no ticket state: each ticket carries its own state, sealed with the caller's
  * keys. A key set is safe to share only between servers with the same identity and the same policy.
@@ -477,6 +479,7 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       peerTransportParameters,
       handshakeSecrets,
       serverApplicationSecret,
+      resumed,
     }): ServerFlightEvent => ({
       initial,
       handshake,
@@ -485,6 +488,7 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       peerTransportParameters,
       handshakeSecrets: new Secret<TrafficSecrets>(Redacted.value(handshakeSecrets)),
       serverApplicationSecret: new Secret<Uint8Array>(Redacted.value(serverApplicationSecret)),
+      resumed,
     }),
     Complete: ({ clientApplicationSecret, sessionTickets }): CompleteEvent => ({
       clientApplicationSecret: new Secret<Uint8Array>(Redacted.value(clientApplicationSecret)),
@@ -515,9 +519,9 @@ export interface ServerConnection {
 /** What a caller chooses about one connection. */
 export interface ServerConnectionOptions {
   /**
-   * Issues resumption tickets after the client Finished.
+   * Issues resumption tickets after the client Finished, and accepts the ones it issued.
    *
-   * Omit it to issue none.
+   * Omit it to issue none and to answer a PSK offer with a full handshake.
    */
   readonly tickets?: SessionTickets;
 }

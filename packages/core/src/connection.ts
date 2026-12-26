@@ -8,9 +8,9 @@ import {
 } from "./handshake/server-flight";
 import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
+import { acceptPsk } from "./handshake/pre-shared-key";
 import type { SessionTickets } from "./handshake/session-ticket";
 import {
-  credentialAt,
   type ServerIdentity,
   type SigningIdentity,
   signingIdentity,
@@ -18,7 +18,7 @@ import {
 import type { TlsCrypto } from "./tls-layer";
 import { type CipherSuite, HandshakeType } from "./wire/codes";
 import { readMessage } from "./wire/reader";
-import { snapshot } from "./wire/writer";
+import { join, snapshot } from "./wire/writer";
 
 /** What an `Initial` event carries. */
 interface InitialFields {
@@ -69,9 +69,9 @@ export type CompleteEvent = Data.TaggedEnum.Value<ConnectionEvent, "Complete">;
 /** What a caller chooses about one connection. */
 export interface ServerConnectionOptions {
   /**
-   * Issues resumption tickets after the client Finished.
+   * Issues resumption tickets after the client Finished, and accepts the ones it issued.
    *
-   * Omit it to issue none.
+   * Omit it to issue none and to answer a PSK offer with a full handshake.
    */
   readonly tickets?: SessionTickets;
 }
@@ -135,13 +135,16 @@ const answer = Effect.fnUntraced(function* (
   { identity, transportParameters, tickets }: Local,
   offer: ReadyFields,
   transcript: Uint8Array,
+  binderBefore: Uint8Array,
 ) {
+  const resumption = yield* acceptPsk(tickets, offer, binderBefore);
   const { flight, pending } = yield* buildFlight(
-    credentialAt(identity, offer.credential),
+    identity,
     transportParameters,
     offer,
     transcript,
     tickets,
+    resumption,
   );
   return { next: State.AwaitingFinished(pending), event: ConnectionEvent.ServerFlight(flight) };
 });
@@ -158,11 +161,14 @@ const requestRetry = (first: Uint8Array, opening: RetryFields): Step => {
   };
 };
 
+/** The bytes before a first ClientHello in the transcript its binders cover (RFC 8446 §4.2.11.2). */
+const EMPTY = new Uint8Array();
+
 const readHello = Effect.fnUntraced(function* (local: Local, clientHello: Uint8Array) {
   const opening = yield* Effect.fromResult(parseOpening(clientHello, local.identity));
   return opening._tag === "Retry"
     ? requestRetry(clientHello, opening)
-    : yield* answer(local, opening, clientHello);
+    : yield* answer(local, opening, clientHello, EMPTY);
 });
 
 const readRetriedHello = Effect.fnUntraced(function* (
@@ -171,8 +177,9 @@ const readRetriedHello = Effect.fnUntraced(function* (
   second: Uint8Array,
 ) {
   const offer = yield* Effect.fromResult(parseSecondHello(opening, second, local.identity));
-  const transcript = yield* opening.suite.schedule.retryTranscript(first, retry, second);
-  return yield* answer(local, offer, transcript);
+  const prefix = yield* opening.suite.schedule.retryPrefix(first);
+  const before = join(prefix, retry);
+  return yield* answer(local, offer, join(before, second), before);
 });
 
 const verifyData = (message: Uint8Array, length: number) =>

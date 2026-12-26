@@ -12,6 +12,8 @@ publish means.
 - A connection issues resumption tickets after the client Finished when the caller passes
   `makeSessionTickets`, and `Complete` carries the NewSessionTicket messages to send. The server keeps
   no ticket state: each ticket is sealed with AES-256-GCM under the caller's keys.
+- The same option resumes a session from a ticket it issued, with a fresh key exchange and no 0-RTT.
+  `ServerFlight` reports `resumed`. Repeated resumption ends seven days after the full handshake.
 - **Breaking, Effect API:** `makeServerIdentity` reports invalid ALPN names as a typed
   `InvalidServerIdentity` failure, not a defect.
 - **Breaking, Effect API:** the contents of a `ServerIdentity` are private.

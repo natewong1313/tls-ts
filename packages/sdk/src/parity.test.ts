@@ -16,6 +16,14 @@ import { h2, h3 } from "../../core/src/testing/client-hello";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
 import { decodeTicket } from "../../core/src/testing/session-ticket";
 import {
+  messages,
+  pskHello,
+  pskProof,
+  readServerHello,
+  resumptionMasterSecret,
+  resumptionPsk,
+} from "../../core/src/testing/psk-client";
+import {
   type ConnectionEvent as EffectEvent,
   createServerConnection as createEffectConnection,
   InvalidServerIdentity as EffectInvalidServerIdentity,
@@ -439,4 +447,92 @@ it("rejects invalid credentials with a plain error", async () => {
     ).then(() => undefined),
   );
   expect(failureOf(effect)).toEqual(failureOf(native));
+});
+
+/** The hash every resumption here uses, which TLS_AES_128_GCM_SHA256 determines. */
+const HASH = "SHA-256";
+
+/** One SDK's resumed handshake, reduced to the parts both SDKs must report the same. */
+const resumedIn = async (sdk: Sdk, setup: Fixture) => {
+  const first = await sdk.connect(SERVER_PARAMETERS.slice(), Option.some(TICKET_KEY.slice()));
+  const firstHello = hello([X25519], [[X25519, setup.client.key]], undefined, undefined, [
+    PSK_DHE_KE,
+  ]);
+  await first.read(firstHello);
+  const firstFlight = lastFlight(await first.output());
+  const firstProof = await Effect.runPromise(
+    pskProof({
+      hash: HASH,
+      psk: Option.none(),
+      pair: setup.client.pair,
+      serverShare: readServerHello(firstFlight.initial).keyShare,
+      before: [firstHello],
+      initial: firstFlight.initial,
+      handshake: firstFlight.handshake,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  await first.read(firstProof.finished);
+  const issued = decodeTicket(onlyComplete(await first.output()).sessionTickets[0]);
+  const secret = await Effect.runPromise(
+    resumptionMasterSecret(
+      HASH,
+      firstProof.masterSecret,
+      firstHello,
+      firstFlight.initial,
+      firstFlight.handshake,
+      firstProof.finished,
+    ).pipe(Effect.provide(tlsLayer)),
+  );
+  const psk = await Effect.runPromise(
+    resumptionPsk(HASH, secret, issued.nonce).pipe(Effect.provide(tlsLayer)),
+  );
+
+  const second = await sdk.connect(SERVER_PARAMETERS.slice(), Option.some(TICKET_KEY.slice()));
+  const side = await Effect.runPromise(makeClient(X25519).pipe(Effect.provide(tlsLayer)));
+  const offered = await Effect.runPromise(
+    pskHello({
+      groups: [X25519],
+      shares: [[X25519, side.key]],
+      identities: [{ identity: issued.ticket, psk, age: 0 }],
+      hash: HASH,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  await second.read(offered.message);
+  const flight = lastFlight(await second.output());
+  const serverHello = readServerHello(flight.initial);
+  const proof = await Effect.runPromise(
+    pskProof({
+      hash: HASH,
+      psk: Option.some(psk),
+      pair: side.pair,
+      serverShare: serverHello.keyShare,
+      before: [offered.message],
+      initial: flight.initial,
+      handshake: flight.handshake,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  expect(reveal(sdk, flight.handshakeSecrets)).toEqual(proof.handshake);
+  expect(reveal(sdk, flight.serverApplicationSecret)).toEqual(proof.application.server);
+  await second.read(proof.finished);
+  const complete = onlyComplete(await second.output());
+  expect(reveal(sdk, complete.clientApplicationSecret)).toEqual(proof.application.client);
+  return {
+    resumed: flight.resumed,
+    selected: serverHello.selectedIdentity,
+    types: messages(flight.handshake).map(({ type }) => type),
+    initialLength: flight.initial.length,
+    handshakeLength: flight.handshake.length,
+    tickets: complete.sessionTickets.map((message) => decodeTicket(message).lifetime),
+  };
+};
+
+it("resumes a session with no certificate flight in both SDKs", async () => {
+  const setup = await fixture();
+  const native = await resumedIn(nativeSdk(setup), setup);
+  const effect = await resumedIn(effectSdk(setup), setup);
+  expect(native.resumed).toBe(true);
+  expect(native.selected).toEqual(Option.some(0));
+  expect(native.types).toEqual([8, 20]);
+  expect(native.tickets).toEqual([TICKET_LIFETIME, TICKET_LIFETIME]);
+  expect(native).toEqual(effect);
 });

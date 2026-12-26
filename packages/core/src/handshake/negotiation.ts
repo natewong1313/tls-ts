@@ -14,9 +14,10 @@ import {
   NULL_COMPRESSION,
   TLS_1_3,
 } from "../wire/codes";
-import { TlsReader } from "../wire/reader";
+import { type Field, TlsReader } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { type PskOffer, type PskRequest, readOfferedPsks } from "./pre-shared-key";
 import { suiteFor, type SuiteSchedule } from "./schedule";
 import { readServerName, ServerNameOffer } from "./server-name";
 
@@ -38,19 +39,21 @@ export interface ClientShare {
   readonly key: Uint8Array;
 }
 
+/**
+ * The credential a full handshake signs with, or the alert it needs.
+ *
+ * RFC 8446 §9.2 makes signature_algorithms required only for certificate authentication, so a
+ * ClientHello that offers a PSK may leave it out, and the alert waits until no PSK is accepted. A
+ * ClientHello without a PSK fails at once.
+ */
+type Credential = Result.Result<number, TlsAlert>;
+
 /** What the server has from a ClientHello it can answer without a retry. */
-export interface ReadyFields {
+export interface ReadyFields extends PskRequest {
   readonly share: ClientShare;
-  /** The negotiated suite, and the schedule its hash determines. */
-  readonly suite: SuiteSchedule;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
-  /** The chosen credential's position in the server's list. */
-  readonly credential: number;
-  /** The hostname the credential serves, when the configuration is named. */
-  readonly serverName: Option.Option<string>;
-  /** Whether the client will resume with (EC)DHE, which a ticket needs (RFC 8446 §4.2.9). */
-  readonly pskDheKe: boolean;
+  readonly credential: Credential;
 }
 
 /** What the server has from a ClientHello it needs a retry to answer. */
@@ -63,8 +66,8 @@ export interface RetryFields {
   readonly transportParameters: Uint8Array;
   /** The first ClientHello, whose fields the retried one must repeat (RFC 8446 §4.1.2). */
   readonly hello: ClientHello;
-  /** The credential chosen from the first ClientHello, which the retry must keep using. */
-  readonly credential: number;
+  /** The credential the first ClientHello chose, or the alert a full handshake needs. */
+  readonly credential: Credential;
 }
 
 /** What the server can do with a first ClientHello. */
@@ -82,12 +85,13 @@ interface HelloOffer {
   readonly suite: SuiteSchedule;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
-  /** The signature schemes the client offers (RFC 8446 §4.2.3). */
-  readonly signatureSchemes: readonly number[];
+  readonly credential: Credential;
   /** The hostname it named, and the credentials that may serve it. */
   readonly host: HostChoice;
   /** Whether it offered `psk_dhe_ke` (RFC 8446 §4.2.9). */
   readonly pskDheKe: boolean;
+  /** The pre_shared_key offer it made, when it made one (RFC 8446 §4.2.11). */
+  readonly psk: Option.Option<PskOffer>;
 }
 
 /** The server_name a ClientHello offered, and the credentials it allows. */
@@ -97,14 +101,18 @@ interface HostChoice {
 }
 
 /** An extension that holds one vector and nothing else. */
-interface ListExtension {
-  readonly type: number;
-  /** The alert a ClientHello without the extension gets. */
-  readonly missing: Alert;
+interface VectorShape {
   /** Bytes in the vector's length prefix. */
   readonly width: 1 | 2;
   /** The shortest vector allowed, in bytes. */
   readonly min: number;
+}
+
+/** An extension this server requires, which holds one vector and nothing else. */
+interface ListExtension extends VectorShape {
+  readonly type: number;
+  /** The alert a ClientHello without the extension gets. */
+  readonly missing: Alert;
 }
 
 const SUPPORTED_VERSIONS: ListExtension = {
@@ -114,12 +122,8 @@ const SUPPORTED_VERSIONS: ListExtension = {
   min: 2,
 };
 
-const SIGNATURE_ALGORITHMS: ListExtension = {
-  type: ExtensionType.SignatureAlgorithms,
-  missing: Alert.MissingExtension,
-  width: 2,
-  min: 2,
-};
+/** `signature_algorithms`, which only a full handshake needs (RFC 8446 §9.2). */
+const SIGNATURE_ALGORITHMS: VectorShape = { width: 2, min: 2 };
 
 const SUPPORTED_GROUPS: ListExtension = {
   type: ExtensionType.SupportedGroups,
@@ -146,16 +150,34 @@ const ALPN: ListExtension = {
 /** `psk_dhe_ke`, the only mode this server resumes with (RFC 8446 §4.2.9). */
 const PSK_DHE_KE = 1;
 
-const readList = (extensions: Extensions, { type, missing, width, min }: ListExtension) =>
+const readVector = (field: Field, { width, min }: VectorShape) =>
   Result.gen(function* () {
-    const content = new TlsReader(yield* required(extensions, type, missing));
+    const content = new TlsReader(field);
     const list = yield* content.readVector(width, min);
     yield* content.end();
     return list;
   });
 
+const readList = (extensions: Extensions, { type, missing, ...shape }: ListExtension) =>
+  Result.flatMap(required(extensions, type, missing), (field) => readVector(field, shape));
+
 const readCodeList = (extensions: Extensions, extension: ListExtension) =>
   Result.flatMap(readList(extensions, extension), (list) => list.readCodes());
+
+/**
+ * The signature schemes a ClientHello offers, or none when it leaves the extension out.
+ *
+ * A present extension always holds at least one scheme, so an empty list means the extension is
+ * missing, which only a full handshake treats as a failure (RFC 8446 §9.2).
+ */
+const readSignatureSchemes = (
+  extensions: Extensions,
+): Result.Result<readonly number[], TlsAlert> => {
+  const field = extensions.get(ExtensionType.SignatureAlgorithms);
+  return field === undefined
+    ? Result.succeed([])
+    : Result.flatMap(readVector(field, SIGNATURE_ALGORITHMS), (list) => list.readCodes());
+};
 
 /** Reads the key shares, which must follow the order of supported_groups (RFC 8446 §4.2.8). */
 const readShares = (groups: readonly number[], cursor: TlsReader) =>
@@ -234,12 +256,18 @@ const selectSuite = (
     : Result.succeed(suiteFor(code));
 };
 
-/** The first credential whose signature scheme the client offers. */
+/** The first credential whose signature scheme the client offers, or the alert a full handshake needs. */
 const selectCredential = (
   { credentials }: ServerPreferences,
   offered: readonly number[],
   candidates: readonly number[],
-): Result.Result<number, TlsAlert> => {
+): Credential => {
+  if (offered.length === 0) {
+    return refuse(
+      Alert.MissingExtension,
+      `Missing ClientHello extension ${ExtensionType.SignatureAlgorithms}.`,
+    );
+  }
   const index = candidates.find((candidate) =>
     offered.includes(credentials[candidate].signatureScheme),
   );
@@ -280,8 +308,18 @@ const credentialCandidates = (
       Result.flatMap(readServerName(extensions), (offer) => namedCandidates(hosts, offer)),
   });
 
+/** Reads the pre_shared_key offer, and the ClientHello prefix its binders cover (RFC 8446 §4.2.11). */
+const readPsk = (message: Uint8Array, extensions: Extensions) =>
+  Result.gen(function* () {
+    const field = extensions.get(ExtensionType.PreSharedKey);
+    if (field === undefined) return Option.none<PskOffer>();
+    const psks = yield* readOfferedPsks(field);
+    return Option.some({ psks, truncated: message.subarray(0, psks.bindersOffset) });
+  });
+
 /** Reads what a ClientHello offers, leaving the choice of credential and key share to its caller. */
 export const readOffer = (
+  message: Uint8Array,
   hello: ClientHello,
   preferences: ServerPreferences,
 ): Result.Result<HelloOffer, HandshakeError> =>
@@ -293,7 +331,7 @@ export const readOffer = (
       return yield* refuse(Alert.ProtocolVersion, "TLS 1.3 required.");
     }
     const suite = yield* selectSuite(preferences, suites);
-    const signatureSchemes = yield* readCodeList(extensions, SIGNATURE_ALGORITHMS);
+    const signatureSchemes = yield* readSignatureSchemes(extensions);
     const groups = yield* readCodeList(extensions, SUPPORTED_GROUPS);
     const shares = yield* readShares(groups, yield* readList(extensions, KEY_SHARE));
     const protocol = yield* selectProtocol(
@@ -307,15 +345,19 @@ export const readOffer = (
     );
     const host = yield* credentialCandidates(extensions, preferences);
     const pskDheKe = yield* readPskDheKe(extensions);
+    const psk = yield* readPsk(message, extensions);
+    const credential = selectCredential(preferences, signatureSchemes, host.candidates);
+    if (Option.isNone(psk)) yield* credential;
     return {
       groups,
       shares,
       suite,
       protocol,
       transportParameters: parameters.bytes,
-      signatureSchemes,
+      credential,
       host,
       pskDheKe,
+      psk,
     };
   });
 
@@ -331,8 +373,17 @@ export const shareFor = (
 /** Chooses between the shares a ClientHello carries and asking for another. */
 const choose = (
   hello: ClientHello,
-  { groups, shares, suite, protocol, transportParameters, host, pskDheKe }: HelloOffer,
-  credential: number,
+  {
+    groups,
+    shares,
+    suite,
+    protocol,
+    transportParameters,
+    host,
+    pskDheKe,
+    psk,
+    credential,
+  }: HelloOffer,
 ): Result.Result<Opening, HandshakeError> => {
   for (const group of NAMED_GROUPS) {
     const key = shares.get(group.id);
@@ -346,6 +397,7 @@ const choose = (
           credential,
           serverName: host.serverName,
           pskDheKe,
+          psk,
         }),
       );
     }
@@ -368,11 +420,5 @@ export const parseOpening = (
 ): Result.Result<Opening, HandshakeError> =>
   Result.gen(function* () {
     const hello = yield* readClientHello(message);
-    const offer = yield* readOffer(hello, preferences);
-    const credential = yield* selectCredential(
-      preferences,
-      offer.signatureSchemes,
-      offer.host.candidates,
-    );
-    return yield* choose(hello, offer, credential);
+    return yield* choose(hello, yield* readOffer(message, hello, preferences));
   });

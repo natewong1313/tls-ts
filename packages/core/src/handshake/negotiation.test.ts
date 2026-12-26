@@ -51,9 +51,10 @@ const standardResult = (pskDheKe = false) =>
     suite: AES128,
     protocol: h3,
     transportParameters: Uint8Array.of(7),
-    credential: 0,
+    credential: Result.succeed(0),
     serverName: Option.none(),
     pskDheKe,
+    psk: Option.none(),
   });
 
 const extension = (id: number, data: number[]): [number, number[]] => [id, data];
@@ -68,9 +69,10 @@ const keyShareResult = (group: 23 | 29) =>
     suite: AES128,
     protocol: h3,
     transportParameters: Uint8Array.of(7),
-    credential: 0,
+    credential: Result.succeed(0),
     serverName: Option.none(),
     pskDheKe: false,
+    psk: Option.none(),
   });
 
 const pskExtension = (identity: Uint8Array, age: Uint8Array, binder: Uint8Array) => [
@@ -121,9 +123,10 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             transportParameters: params,
             share: { group: NAMED_GROUPS.find(({ id }) => id === group), key },
             suite: AES128,
-            credential: 0,
+            credential: Result.succeed(0),
             serverName: Option.none(),
             pskDheKe: false,
+            psk: Option.none(),
           }),
         );
       }),
@@ -240,11 +243,29 @@ it("gives ChaCha20-Poly1305 the SHA-256 schedule (RFC 8446 Appendix B.4)", () =>
   });
 });
 
-it("rejects a client whose schemes no credential supports", () => {
-  const input = encode(standard().set(13, list([4, 1, 5, 3, 8, 8, 8, 9])));
-  expect(parseOpening(input, preferences([0x403, 0x807, 0x804]))).toMatchObject({
-    _tag: "Failure",
-    failure: { description: 40 },
+it("rejects a client whose schemes no credential supports, before it asks for a retry", () => {
+  const input = standard().set(13, list([4, 1, 5, 3, 8, 8, 8, 9]));
+  for (const hello of [input, new Map(input).set(51, [0, 0])]) {
+    expect(parseOpening(encode(hello), preferences([0x403, 0x807, 0x804]))).toMatchObject({
+      _tag: "Failure",
+      failure: { description: 40 },
+    });
+  }
+});
+
+it("defers what a full handshake needs to sign with until no PSK is accepted (RFC 8446 §9.2)", () => {
+  const offered = pskExtension(Uint8Array.of(1), new Uint8Array(4), new Uint8Array(32));
+  const withPsk = () => standard().set(45, [1, 1]).set(41, offered);
+  const absent = withPsk();
+  absent.delete(13);
+  expect(parse(encode(absent))).toMatchObject({
+    _tag: "Success",
+    success: { _tag: "Ready", credential: { _tag: "Failure", failure: { description: 109 } } },
+  });
+  const unsupported = encode(withPsk().set(13, list([4, 1, 5, 3, 8, 8, 8, 9])));
+  expect(parseOpening(unsupported, preferences([0x403, 0x807, 0x804]))).toMatchObject({
+    _tag: "Success",
+    success: { _tag: "Ready", credential: { _tag: "Failure", failure: { description: 40 } } },
   });
 });
 
@@ -270,10 +291,15 @@ it("ignores the contents of extensions it does not use", () => {
 });
 
 it("requires a PSK offer to come last and to name its exchange modes", () => {
-  const offer = () => standard().set(45, [1, 1]);
-  expect(Result.isSuccess(parse(encode(offer().set(41, []))))).toBe(true);
-  rejects(encode(offer().set(41, []).set(21, [])), 47);
-  rejects(encode(standard().set(41, [])), 109);
+  const offered = pskExtension(
+    Uint8Array.of(1, 2, 3),
+    Uint8Array.of(0, 0, 0, 0),
+    new Uint8Array(32),
+  );
+  const offer = () => standard().set(45, [1, 1]).set(41, offered);
+  expect(Result.isSuccess(parse(encode(offer())))).toBe(true);
+  rejects(encode(offer().set(21, [])), 47);
+  rejects(encode(standard().set(41, offered)), 109);
 });
 
 /** Mode lists a ClientHello may carry, and whether one of them is `psk_dhe_ke` (RFC 8446 §4.2.9). */
@@ -342,7 +368,7 @@ it("rejects an extension that appears twice, adjacent or separated (RFC 8446 §4
   for (const [name, id, separated] of cases) rejects(encode(duplicate(id, separated)), 47, name);
 });
 
-it.effect("ignores an unused PSK offer with a realistic encoding (RFC 8446 §4.2.11)", () =>
+it.effect("parses an unused PSK offer with a realistic encoding (RFC 8446 §4.2.11)", () =>
   checkProperty(
     Arbitrary.all({
       identity: byteString(1, 32),
@@ -359,7 +385,17 @@ it.effect("ignores an unused PSK offer with a realistic encoding (RFC 8446 §4.2
           [45, [1, mode]],
           [41, pskExtension(identity, age, binder)],
         ];
-        expect(parse(encode(entries))).toEqual(standardResult(mode === 1));
+        expect(parse(encode(entries))).toMatchObject({
+          _tag: "Success",
+          success: {
+            _tag: "Ready",
+            pskDheKe: mode === 1,
+            psk: {
+              _tag: "Some",
+              value: { psks: { identities: [{ identity }], binders: [binder] } },
+            },
+          },
+        });
       }),
   ),
 );

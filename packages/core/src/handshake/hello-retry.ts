@@ -1,7 +1,7 @@
 import { Bytes, Result } from "effect";
 import { type HandshakeError, illegal, type TlsAlert } from "../errors";
 import { ExtensionType } from "../wire/codes";
-import { type Field, TlsReader } from "../wire/reader";
+import type { Field } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello } from "./client-hello";
 import type { NamedGroup } from "./named-group";
 import {
@@ -11,6 +11,7 @@ import {
   type ServerPreferences,
   shareFor,
 } from "./negotiation";
+import { type OfferedPsks, readOfferedPsks } from "./pre-shared-key";
 
 /** `early_data`, which a retried ClientHello must drop and must never add (RFC 8446 §4.1.2). */
 const EARLY_DATA = 42;
@@ -66,17 +67,8 @@ const sameFixed = (first: Extensions, second: Extensions) =>
     }
   });
 
-/** The identities a pre_shared_key offer names, in order, leaving ages and binders out (RFC 8446 §4.2.11). */
-const pskIdentities = (offer: Field): Result.Result<readonly Uint8Array[], TlsAlert> =>
-  Result.gen(function* () {
-    const identities = yield* new TlsReader(offer).readVector(2, 7);
-    const names: Uint8Array[] = [];
-    while (identities.remaining > 0) {
-      names.push((yield* identities.readField(2, 1)).bytes);
-      yield* identities.readBytes(4);
-    }
-    return names;
-  });
+/** The identities an offer names, in order, leaving ages and binders out (RFC 8446 §4.2.11). */
+const names = (psks: OfferedPsks) => psks.identities.map(({ identity }) => identity);
 
 /** Whether `kept` is `offered` with some identities dropped, and the rest in the same order. */
 const isOrderedSubset = (offered: readonly Uint8Array[], kept: readonly Uint8Array[]) => {
@@ -92,9 +84,9 @@ const isOrderedSubset = (offered: readonly Uint8Array[], kept: readonly Uint8Arr
 /** Fails unless the kept identities are the offered ones with some dropped, in the same order. */
 const sameIdentities = (offered: Field, kept: Field): Result.Result<void, TlsAlert> =>
   Result.gen(function* () {
-    const identities = yield* pskIdentities(offered);
-    const remaining = yield* pskIdentities(kept);
-    if (!isOrderedSubset(identities, remaining)) {
+    const first = names(yield* readOfferedPsks(offered));
+    const remaining = names(yield* readOfferedPsks(kept));
+    if (!isOrderedSubset(first, remaining)) {
       return yield* illegal(
         "A retried pre_shared_key offer must keep an ordered subset of its identities.",
       );
@@ -162,7 +154,8 @@ export const parseSecondHello = (
 ): Result.Result<ReadyFields, HandshakeError> =>
   Result.gen(function* () {
     const second = yield* readClientHello(message);
-    const { shares, protocol, transportParameters, host, pskDheKe } = yield* readOffer(
+    const { shares, protocol, transportParameters, host, pskDheKe, psk } = yield* readOffer(
+      message,
       second,
       preferences,
     );
@@ -176,5 +169,6 @@ export const parseSecondHello = (
       credential: opening.credential,
       serverName: host.serverName,
       pskDheKe,
+      psk,
     };
   });

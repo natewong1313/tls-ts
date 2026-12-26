@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { expect } from "vite-plus/test";
 import { tlsLayer } from "../index";
 import { sha256Schedule, sha384Schedule } from "./schedule";
@@ -11,6 +11,7 @@ it.effect(
       const keys = yield* sha256Schedule.handshakeKeys(
         hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"),
         hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"),
+        Option.none(),
       );
       expect(keys.handshake.client).toEqual(
         hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"),
@@ -56,7 +57,11 @@ it.effect("matches SHA-384 traffic secrets and both Finished tags", () =>
     const shared = Uint8Array.from({ length: 32 }, (_, i) => i);
     const hellos = new TextEncoder().encode("hellos");
     const authentication = new TextEncoder().encode("authentication");
-    const keys = yield* sha384Schedule.handshakeKeys(shared, yield* sha384Schedule.hash(hellos));
+    const keys = yield* sha384Schedule.handshakeKeys(
+      shared,
+      yield* sha384Schedule.hash(hellos),
+      Option.none(),
+    );
     expect(keys.handshake.client).toEqual(
       hex(
         "9dcf1ba444642408b31e8f6142555fc555dd5cd1ff61b34cc69696d1be4ea9c6cfd344d527ed2c0f91b53d35d7950302",

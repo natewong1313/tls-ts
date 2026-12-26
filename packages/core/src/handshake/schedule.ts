@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { Digest, Mac } from "effect/crypto";
 import { CipherSuite, HandshakeType } from "../wire/codes";
 import { join, message, u16, vector } from "../wire/writer";
@@ -26,10 +26,8 @@ const makeSchedule = (mac: Mac.Algorithm) => {
   const hash = (...parts: readonly Uint8Array[]) =>
     Digest.Digest.use((d) => d.digest(digest, join(...parts)));
 
-  const retryTranscript = (first: Uint8Array, retry: Uint8Array, second: Uint8Array) =>
-    Effect.map(hash(first), (value) =>
-      join(message(HandshakeType.MessageHash, value), retry, second),
-    );
+  const retryPrefix = (first: Uint8Array) =>
+    Effect.map(hash(first), (value) => message(HandshakeType.MessageHash, value));
 
   const macKey = (key: Uint8Array) => Mac.key(mac, key);
 
@@ -63,9 +61,18 @@ const makeSchedule = (mac: Mac.Algorithm) => {
       { concurrency: 2 },
     );
 
-  const handshakeKeys = Effect.fnUntraced(function* (shared: Uint8Array, transcript: Uint8Array) {
-    const early = yield* hmac(zero, zero);
-    const secret = yield* derive(early, shared);
+  const earlySecret = (psk: Option.Option<Uint8Array>) =>
+    hmac(
+      zero,
+      Option.getOrElse(psk, () => zero),
+    );
+
+  const handshakeKeys = Effect.fnUntraced(function* (
+    shared: Uint8Array,
+    transcript: Uint8Array,
+    psk: Option.Option<Uint8Array>,
+  ) {
+    const secret = yield* derive(yield* earlySecret(psk), shared);
     const handshake = yield* traffic(secret, "hs", transcript);
     const master = yield* derive(secret, zero);
     return {
@@ -85,18 +92,36 @@ const makeSchedule = (mac: Mac.Algorithm) => {
     return (tag: Uint8Array) => Mac.Mac.use((m) => m.verify(key, tag, transcript));
   });
 
+  const binderVerifier = Effect.fnUntraced(function* (psk: Uint8Array, transcript: Uint8Array) {
+    const binderKey = yield* expand(
+      yield* earlySecret(Option.some(psk)),
+      "res binder",
+      yield* hash(empty),
+    );
+    const key = yield* macKey(yield* expand(binderKey, "finished", empty));
+    return (binder: Uint8Array) => Mac.Mac.use((m) => m.verify(key, binder, transcript));
+  });
+
   return {
     digestLength: digest.outputLength,
     hash,
-    retryTranscript,
+    retryPrefix,
     handshakeKeys,
     resumptionPsk: (resumptionMasterSecret: Uint8Array, nonce: Uint8Array) =>
       expand(resumptionMasterSecret, "resumption", nonce),
     serverFinished,
     clientVerifier,
+    binderVerifier,
   };
 };
 
+/**
+ * The key schedule of one cipher suite.
+ *
+ * `retryPrefix` is the message_hash that replaces ClientHello1 after a retry (RFC 8446 §4.4.1).
+ * `handshakeKeys` takes the PSK a resumed handshake uses, which seeds its early secret (§7.1), and
+ * `binderVerifier` checks a client's binder with the key the "res binder" label derives (§4.2.11.2).
+ */
 export type KeySchedule = ReturnType<typeof makeSchedule>;
 
 export const sha256Schedule = makeSchedule(Mac.hmacSha256);
