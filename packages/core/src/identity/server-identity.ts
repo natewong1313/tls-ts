@@ -1,9 +1,10 @@
-import { Array as Arr, Effect } from "effect";
+import { Array as Arr, Effect, Option, Result } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
 import { InvalidServerIdentity } from "../errors";
 import { HandshakeType } from "../wire/codes";
 import { join, message, snapshot, u16, vector } from "../wire/writer";
 import { validateCredentials } from "./credentials";
+import { normalizeHostname } from "./hostname";
 import { SIGNATURE_SCHEMES, type ServerKeyAlgorithm } from "./signature-scheme";
 
 /** One certificate chain and the key that signs with it. */
@@ -15,6 +16,12 @@ export interface ServerCredentialOptions {
    */
   readonly certificateChain: readonly [Uint8Array, ...Uint8Array[]];
   readonly privateKey: Signature.PrivateKey<ServerKeyAlgorithm>;
+}
+
+/** One certificate chain and its key, bound to the DNS hostname it serves. */
+export interface ServerNamedCredentialOptions extends ServerCredentialOptions {
+  /** The exact ASCII DNS hostname this credential serves; compared case-insensitively. */
+  readonly serverName: string;
 }
 
 /** What a caller chooses about a server with one certificate chain. */
@@ -35,6 +42,20 @@ export interface ServerCredentialsOptions {
   readonly credentials: readonly [ServerCredentialOptions, ...ServerCredentialOptions[]];
 }
 
+/** What a caller chooses about a server that selects a credential by server_name (RFC 6066 §3). */
+export interface ServerNamedCredentialsOptions {
+  /** ALPN names in order of preference, each 1 to 255 bytes. */
+  readonly protocols: readonly Uint8Array[];
+  /**
+   * At least one hostname-bound credential, in server preference order.
+   *
+   * A handshake uses the first credential for the ClientHello's hostname whose signature scheme the
+   * client offers. A hostname with no credential gets `unrecognized_name`, and a ClientHello with no
+   * server_name gets `missing_extension`.
+   */
+  readonly credentials: readonly [ServerNamedCredentialOptions, ...ServerNamedCredentialOptions[]];
+}
+
 /** One checked certificate chain and signing key. */
 export interface ServerCredential {
   /** The one signature scheme the private key can sign with. */
@@ -53,6 +74,8 @@ export interface SigningIdentity {
   readonly protocols: readonly Uint8Array[];
   /** At least one credential, in server preference order. */
   readonly credentials: readonly [ServerCredential, ...ServerCredential[]];
+  /** The credential positions that serve each hostname, when the configuration is named. */
+  readonly hosts: Option.Option<ReadonlyMap<string, readonly number[]>>;
 }
 
 const SigningIdentityId: unique symbol = Symbol("tls-ts/SigningIdentity");
@@ -109,9 +132,31 @@ const signedContent = (transcriptHash: Uint8Array) =>
 
 /** The credential pairs a caller configured, in server order. */
 const credentialOptions = (
-  options: ServerIdentityOptions | ServerCredentialsOptions,
-): readonly ServerCredentialOptions[] =>
+  options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
+): readonly (ServerCredentialOptions | ServerNamedCredentialOptions)[] =>
   "credentials" in options ? options.credentials : [options];
+
+/** The credential positions that serve each hostname, in server order. */
+const hostIndex = (
+  credentials: readonly (ServerCredentialOptions | ServerNamedCredentialOptions)[],
+) => {
+  if (!credentials.some((credential) => "serverName" in credential))
+    return Result.succeed(Option.none());
+  const hosts = new Map<string, number[]>();
+  for (const [position, credential] of credentials.entries()) {
+    if (!("serverName" in credential))
+      return Result.fail(invalid("Every credential must name a host when one does."));
+    const name = credential.serverName;
+    const hostname = normalizeHostname(name);
+    if (Option.isNone(hostname)) {
+      return Result.fail(invalid("Expected an ASCII DNS hostname."));
+    }
+    const positions = hosts.get(hostname.value);
+    if (positions === undefined) hosts.set(hostname.value, [position]);
+    else positions.push(position);
+  }
+  return Result.succeed(Option.some(hosts));
+};
 
 /** Copies a chain before the first suspension, keeping the key as the caller gave it. */
 const copyCredential = ({ certificateChain, privateKey }: ServerCredentialOptions) => ({
@@ -150,12 +195,14 @@ const makeCredential = Effect.fnUntraced(function* ({
 /**
  * Checks and encodes a server's configuration. Call it once, before serving.
  *
- * A caller gives either one credential pair or a nonempty list in server order. Every pair is
- * checked; a handshake uses the first whose signature scheme the client offers. Credentials or ALPN
- * names it cannot serve fail with `InvalidServerIdentity`.
+ * A caller gives one credential pair, a nonempty list in server order, or a nonempty list bound to
+ * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
+ * client offers. A named list requires server_name and selects only among the credentials bound to
+ * the hostname it carries. Credentials, hostnames or ALPN names it cannot serve fail with
+ * `InvalidServerIdentity`.
  */
 export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* (
-  options: ServerIdentityOptions | ServerCredentialsOptions,
+  options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
 ) {
   const configured = credentialOptions(options);
   const credentials = configured.map(copyCredential);
@@ -166,6 +213,7 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
   if (names.length === 0 || names.some(({ length }) => length < 1 || length > 255)) {
     return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
   }
+  const hosts = yield* Effect.fromResult(hostIndex(configured));
   for (const { privateKey, certificateChain } of credentials) {
     if (!isServable(privateKey.algorithm)) {
       return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
@@ -179,7 +227,7 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
     }
   }
   const checked = yield* Effect.forEach(credentials, makeCredential);
-  const signing: SigningIdentity = { protocols: names, credentials: checked };
+  const signing: SigningIdentity = { protocols: names, credentials: checked, hosts };
   const identity: ServerIdentity = { [SigningIdentityId]: signing };
   return Object.freeze(identity);
 });

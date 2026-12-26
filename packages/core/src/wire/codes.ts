@@ -11,8 +11,9 @@ export const HandshakeType = {
 
 export type HandshakeType = (typeof HandshakeType)[keyof typeof HandshakeType];
 
-/** The extensions this server reads or writes (RFC 8446 §4.2, RFC 9001 §8.2). */
+/** The extensions this server reads or writes (RFC 6066 §3, RFC 8446 §4.2, RFC 9001 §8.2). */
 export const ExtensionType = {
+  ServerName: 0,
   SupportedGroups: 10,
   SignatureAlgorithms: 13,
   Alpn: 16,

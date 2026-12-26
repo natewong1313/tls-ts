@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Result } from "effect";
+import { Arbitrary, Effect, Option, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseOpening } from "./negotiation";
@@ -9,6 +9,7 @@ import { encode, fields, h2, h3, list, standard, word } from "../testing/client-
 const preferences = (signatureSchemes: readonly number[]) => ({
   protocols: [h3],
   credentials: signatureSchemes.map((signatureScheme) => ({ signatureScheme })),
+  hosts: Option.none(),
 });
 
 const parse = (input: Uint8Array) => parseOpening(input, preferences([0x807]));
@@ -31,6 +32,7 @@ const standardResult = () =>
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
+    serverName: Option.none(),
   });
 
 const extension = (id: number, data: number[]): [number, number[]] => [id, data];
@@ -45,6 +47,7 @@ const keyShareResult = (group: 23 | 29) =>
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
+    serverName: Option.none(),
   });
 
 const pskExtension = (identity: Uint8Array, age: Uint8Array, binder: Uint8Array) => [
@@ -85,6 +88,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
         const result = parseOpening(encode(input), {
           protocols: [protocol, h2],
           credentials: [{ signatureScheme: 0x403 }],
+          hosts: Option.none(),
         });
         expect(result).toEqual(
           Result.succeed({
@@ -93,6 +97,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             transportParameters: params,
             share: { group: NAMED_GROUPS.find(({ id }) => id === group), key },
             credential: 0,
+            serverName: Option.none(),
           }),
         );
       }),

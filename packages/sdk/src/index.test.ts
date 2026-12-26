@@ -118,3 +118,23 @@ it("reports a nonempty session ID as a native QUIC error", async () => {
     QuicProtocolViolation,
   );
 });
+
+it("rejects mixed host bindings and copies each name before key import", async () => {
+  const plain = await options(cases[0]);
+  const named = { ...(await options(cases[1])), serverName: "second.test" };
+  const protocols = [h3];
+  await expect(
+    makeServerIdentity({ protocols, credentials: [plain, named] }),
+  ).rejects.toBeInstanceOf(InvalidServerIdentity);
+  await expect(
+    makeServerIdentity({ protocols, credentials: [named, plain] }),
+  ).rejects.toBeInstanceOf(InvalidServerIdentity);
+  const pending = makeServerIdentity({ protocols, credentials: [named] });
+  named.serverName = "other.test";
+  const connection = createServerConnection(await pending, Uint8Array.of(9));
+  const name = new TextEncoder().encode("second.test");
+  await connection.read(
+    encode(standard().set(0, [0, name.length + 3, 0, 0, name.length, ...name])),
+  );
+  expect(connection.output()).toHaveLength(1);
+});

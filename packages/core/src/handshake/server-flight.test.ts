@@ -6,7 +6,17 @@ import { ConnectionEvent, makeServerIdentity, tlsLayer } from "../index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
 import { openConnection } from "../testing/connection";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
-import { encode, fields, frame, h2, h3, list, word } from "../testing/client-hello";
+import {
+  encode,
+  fields,
+  frame,
+  h2,
+  h3,
+  list,
+  serverName,
+  standard,
+  word,
+} from "../testing/client-hello";
 
 const setup = Effect.fnUntraced(function* (group: number) {
   const agreement = yield* KeyAgreement.KeyAgreement;
@@ -219,5 +229,40 @@ it.effect("logs why its own cryptography failed, and tells the client only that 
     );
     expect(failure).toMatchObject({ description: 80, message: "TLS cryptography failed." });
     expect(logged).toEqual([["TLS cryptography failed.", error]]);
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("acknowledges SNI and sends only the requested host's chain", () =>
+  Effect.gen(function* () {
+    const a = yield* ed25519Credentials;
+    const b = yield* p256Credentials;
+    const identity = yield* makeServerIdentity({
+      protocols: [h3],
+      credentials: [
+        { ...a, serverName: "a.test" },
+        { ...b, serverName: "B.TEST" },
+      ],
+    });
+    const open = (extensions: ReturnType<typeof standard>) =>
+      openConnection(identity, {
+        clientHello: encode(extensions),
+        transportParameters: Uint8Array.of(2),
+      });
+    const named = (name: string) => standard().set(0, serverName(name)[1]);
+    const ee = frame(8, list([0, 0, 0, 0, 0, 16, 0, 5, 0, 3, 2, ...h3, 0, 57, 0, 1, 2]));
+    for (const [name, credential] of [
+      ["A.test", a],
+      ["b.test", b],
+    ] as const) {
+      const { flight } = yield* open(named(name));
+      const entries = credential.certificateChain.flatMap((cert) => [0, ...list([...cert]), 0, 0]);
+      const prefix = Uint8Array.of(...ee, ...frame(11, [0, 0, ...list(entries)]));
+      expect(flight.handshake.slice(0, prefix.length)).toEqual(prefix);
+    }
+    expect(yield* Effect.flip(open(standard()))).toMatchObject({ description: 109 });
+    expect(yield* Effect.flip(open(named("other.test")))).toMatchObject({ description: 112 });
+    expect(yield* Effect.flip(open(named("b.test").set(13, list([8, 7]))))).toMatchObject({
+      description: 40,
+    });
   }).pipe(Effect.provide(tlsLayer)),
 );

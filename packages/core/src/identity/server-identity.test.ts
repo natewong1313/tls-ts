@@ -1,11 +1,12 @@
 import { it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
   InvalidServerIdentity,
   makeServerIdentity,
   type ServerCredentialOptions,
+  type ServerNamedCredentialOptions,
   tlsLayer,
 } from "../index";
 import { signingIdentity } from "./server-identity";
@@ -126,5 +127,40 @@ it.effect("keeps validated certificate and ALPN bytes isolated from callers", ()
     certificate.fill(0);
     expect(signing.protocols).toEqual([h3]);
     expect(signing.credentials[0].certificate).toEqual(encoded);
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("groups named credentials by normalized hostname in server order", () =>
+  Effect.gen(function* () {
+    const first = yield* ed25519Credentials;
+    const second = yield* p256Credentials;
+    const third = yield* ed25519Credentials;
+    const credentials: [ServerNamedCredentialOptions, ...ServerNamedCredentialOptions[]] = [
+      { ...first, serverName: "Example.COM" },
+      { ...second, serverName: "example.com" },
+      { ...third, serverName: "b.example" },
+    ];
+    const signing = signingIdentity(yield* makeServerIdentity({ protocols: [h3], credentials }));
+    expect(signing.hosts).toEqual(
+      Option.some(
+        new Map([
+          ["example.com", [0, 1]],
+          ["b.example", [2]],
+        ]),
+      ),
+    );
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("rejects invalid host bindings before serving", () =>
+  Effect.gen(function* () {
+    const credential = yield* ed25519Credentials;
+    const failure = yield* Effect.flip(
+      makeServerIdentity({
+        protocols: [h3],
+        credentials: [{ ...credential, serverName: "test." }],
+      }),
+    );
+    expect(failure).toBeInstanceOf(InvalidServerIdentity);
   }).pipe(Effect.provide(tlsLayer)),
 );

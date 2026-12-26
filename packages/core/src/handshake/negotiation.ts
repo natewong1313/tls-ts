@@ -1,4 +1,4 @@
-import { Bytes, Data, Result } from "effect";
+import { Bytes, Data, Option, Result } from "effect";
 import {
   Alert,
   type HandshakeError,
@@ -17,6 +17,7 @@ import {
 import { TlsReader } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { readServerName, ServerNameOffer } from "./server-name";
 
 /** What the server brings to a negotiation. */
 export interface ServerPreferences {
@@ -24,6 +25,8 @@ export interface ServerPreferences {
   readonly protocols: readonly Uint8Array[];
   /** What the server can sign with, in server preference order. */
   readonly credentials: readonly { readonly signatureScheme: number }[];
+  /** The credential positions that serve each hostname, when the configuration is named. */
+  readonly hosts: Option.Option<ReadonlyMap<string, readonly number[]>>;
 }
 
 /** The key share the server chose from the client's. */
@@ -39,6 +42,8 @@ export interface ReadyFields {
   readonly transportParameters: Uint8Array;
   /** The chosen credential's position in the server's list. */
   readonly credential: number;
+  /** The hostname the credential serves, when the configuration is named. */
+  readonly serverName: Option.Option<string>;
 }
 
 /** What the server has from a ClientHello it needs a retry to answer. */
@@ -69,6 +74,14 @@ interface HelloOffer {
   readonly transportParameters: Uint8Array;
   /** The signature schemes the client offers (RFC 8446 §4.2.3). */
   readonly signatureSchemes: readonly number[];
+  /** The hostname it named, and the credentials that may serve it. */
+  readonly host: HostChoice;
+}
+
+/** The server_name a ClientHello offered, and the credentials it allows. */
+interface HostChoice {
+  readonly serverName: Option.Option<string>;
+  readonly candidates: readonly number[];
 }
 
 /** An extension that holds one vector and nothing else. */
@@ -183,17 +196,52 @@ const checkLegacyFields = ({
 const selectCredential = (
   { credentials }: ServerPreferences,
   offered: readonly number[],
+  candidates: readonly number[],
 ): Result.Result<number, TlsAlert> => {
-  const index = credentials.findIndex(({ signatureScheme }) => offered.includes(signatureScheme));
-  return index === -1
+  const index = candidates.find((candidate) =>
+    offered.includes(credentials[candidate].signatureScheme),
+  );
+  return index === undefined
     ? refuse(Alert.HandshakeFailure, "No shared signature scheme.")
     : Result.succeed(index);
 };
 
+/** Every credential, in server preference order, when the configuration is not named. */
+const allCredentials = ({ credentials }: ServerPreferences): readonly number[] =>
+  credentials.map((_, index) => index);
+
+/** The credentials a named configuration allows for the hostname the ClientHello named. */
+const namedCandidates = (
+  hosts: ReadonlyMap<string, readonly number[]>,
+  offer: ServerNameOffer,
+): Result.Result<HostChoice, HandshakeError> =>
+  ServerNameOffer.$match(offer, {
+    Absent: () => refuse(Alert.MissingExtension, "The server requires server_name."),
+    NoHostName: () => refuse(Alert.UnrecognizedName, "server_name names no DNS hostname."),
+    Host: ({ hostname }) => {
+      const candidates = hosts.get(hostname);
+      return candidates === undefined
+        ? refuse(Alert.UnrecognizedName, "No credential for this server name.")
+        : Result.succeed({ serverName: Option.some(hostname), candidates });
+    },
+  });
+
+/** The credentials a ClientHello may use, in server preference order. */
+const credentialCandidates = (
+  extensions: Extensions,
+  preferences: ServerPreferences,
+): Result.Result<HostChoice, HandshakeError> =>
+  Option.match(preferences.hosts, {
+    onNone: () =>
+      Result.succeed({ serverName: Option.none(), candidates: allCredentials(preferences) }),
+    onSome: (hosts) =>
+      Result.flatMap(readServerName(extensions), (offer) => namedCandidates(hosts, offer)),
+  });
+
 /** Reads what a ClientHello offers, leaving the choice of credential and key share to its caller. */
 export const readOffer = (
   hello: ClientHello,
-  { protocols }: ServerPreferences,
+  preferences: ServerPreferences,
 ): Result.Result<HelloOffer, HandshakeError> =>
   Result.gen(function* () {
     const { extensions } = hello;
@@ -208,13 +256,24 @@ export const readOffer = (
     const signatureSchemes = yield* readCodeList(extensions, SIGNATURE_ALGORITHMS);
     const groups = yield* readCodeList(extensions, SUPPORTED_GROUPS);
     const shares = yield* readShares(groups, yield* readList(extensions, KEY_SHARE));
-    const protocol = yield* selectProtocol(protocols, yield* readList(extensions, ALPN));
+    const protocol = yield* selectProtocol(
+      preferences.protocols,
+      yield* readList(extensions, ALPN),
+    );
     const parameters = yield* required(
       extensions,
       ExtensionType.QuicTransportParameters,
       Alert.MissingExtension,
     );
-    return { groups, shares, protocol, transportParameters: parameters.bytes, signatureSchemes };
+    const host = yield* credentialCandidates(extensions, preferences);
+    return {
+      groups,
+      shares,
+      protocol,
+      transportParameters: parameters.bytes,
+      signatureSchemes,
+      host,
+    };
   });
 
 /** Checks that a share has the encoding of its group (RFC 8446 §4.2.8.2). */
@@ -229,14 +288,20 @@ export const shareFor = (
 /** Chooses between the shares a ClientHello carries and asking for another. */
 const choose = (
   hello: ClientHello,
-  { groups, shares, protocol, transportParameters }: HelloOffer,
+  { groups, shares, protocol, transportParameters, host }: HelloOffer,
   credential: number,
 ): Result.Result<Opening, HandshakeError> => {
   for (const group of NAMED_GROUPS) {
     const key = shares.get(group.id);
     if (key !== undefined) {
       return Result.map(shareFor(group, key), (share) =>
-        Opening.Ready({ share, protocol, transportParameters, credential }),
+        Opening.Ready({
+          share,
+          protocol,
+          transportParameters,
+          credential,
+          serverName: host.serverName,
+        }),
       );
     }
   }
@@ -259,6 +324,10 @@ export const parseOpening = (
   Result.gen(function* () {
     const hello = yield* readClientHello(message);
     const offer = yield* readOffer(hello, preferences);
-    const credential = yield* selectCredential(preferences, offer.signatureSchemes);
+    const credential = yield* selectCredential(
+      preferences,
+      offer.signatureSchemes,
+      offer.host.candidates,
+    );
     return yield* choose(hello, offer, credential);
   });
