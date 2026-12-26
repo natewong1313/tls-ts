@@ -1,6 +1,6 @@
 import { it } from "@effect/vitest";
 import { Deferred, Effect, Fiber, Layer, Redacted, Result } from "effect";
-import { type CryptoError, KeyAgreement, Signature } from "effect/crypto";
+import { type CryptoError, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
   type ConnectionEvent,
@@ -13,46 +13,32 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { handshakeKeys, hash, serverFinished } from "./handshake/schedule";
-import { ed25519Credentials } from "./testing/credentials";
+import { hash, serverFinished } from "./handshake/schedule";
 import {
-  type ClientHelloFields,
-  clientHello,
-  frame,
-  h2,
-  h3,
-  type KeyShare,
-  list,
-  word,
-} from "./testing/client-hello";
+  type Client,
+  CLIENT_PARAMETERS,
+  clientProof,
+  type Group,
+  hello,
+  makeClient,
+  messageHash,
+  offer,
+  P256,
+  X25519,
+} from "./testing/client";
+import { frame, h2, h3, list, word } from "./testing/client-hello";
+import { ed25519Credentials } from "./testing/credentials";
 
-type GroupAlgorithm = KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
-type GroupPair = KeyAgreement.KeyPair<GroupAlgorithm>;
-type Agreement = KeyAgreement.KeyAgreement["Service"];
-
-const X25519 = 29;
-const P256 = 23;
 /** A group the server does not support. */
 const P384 = 24;
 /** A handshake type no state accepts. */
 const KEY_UPDATE = 24;
 const FINISHED_LENGTH = 36;
-/** The client's encoded transport parameters, carried in its ClientHello. */
-const CLIENT_PARAMETERS = Uint8Array.of(7);
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
 const ED25519_SIGNATURE_SCHEME = Uint8Array.of(8, 7);
 const SERVER_VERIFY_CONTEXT = new TextEncoder().encode("TLS 1.3, server CertificateVerify");
-
-/**
- * Where the server's key share starts in a ServerHello.
- *
- * The fields before it are fixed: header, legacy_version, random, an empty session id, cipher
- * suite, compression, the extension block length, supported_versions, and the key_share header
- * (RFC 8446 §4.1.3).
- */
-const SERVER_SHARE_OFFSET = 58;
 
 const hex = (bytes: string) =>
   Uint8Array.from(bytes.match(/../gu) ?? [], (pair) => Number.parseInt(pair, 16));
@@ -62,30 +48,7 @@ const HELLO_RETRY_REQUEST_RANDOM = hex(
   "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c",
 );
 
-const algorithmFor = (group: number): GroupAlgorithm =>
-  group === X25519 ? KeyAgreement.x25519 : KeyAgreement.ecdhP256;
-
 const code24 = (bytes: Uint8Array) => bytes[0] * 65536 + bytes[1] * 256 + bytes[2];
-
-/** The fields every ClientHello here shares; a flow varies only its groups and shares. */
-const CLIENT_HELLO = {
-  legacyVersion: [3, 3],
-  random: new Uint8Array(32),
-  session: new Uint8Array(0),
-  suites: [0x1301],
-  compression: [0],
-  protocols: [h2, h3],
-  params: CLIENT_PARAMETERS,
-  omit: [],
-  extra: [],
-} satisfies Omit<ClientHelloFields, "groups" | "shares">;
-
-/**
- * A ClientHello that offers h2, then h3, sends `shares`, and lists `groups` in the client's
- * preference order.
- */
-const hello = (groups: readonly number[], shares: readonly KeyShare[]) =>
-  clientHello({ ...CLIENT_HELLO, groups, shares });
 
 /**
  * The HelloRetryRequest that asks for `group`.
@@ -110,9 +73,6 @@ const encryptedExtensions = frame(
   8,
   list([0, 16, 0, 5, 0, 3, 2, ...h3, 0, 57, ...list([...SERVER_PARAMETERS])]),
 );
-
-/** The synthetic message that replaces ClientHello1 after a retry (RFC 8446 §4.4.1). */
-const messageHash = (digest: Uint8Array) => Uint8Array.of(254, 0, 0, digest.length, ...digest);
 
 /**
  * What the server signs: 64 spaces, the context string, a zero, and the transcript hash
@@ -145,25 +105,14 @@ const splitFlight = (handshake: Uint8Array) => {
 };
 
 const fixture = Effect.fnUntraced(function* () {
-  const agreement = yield* KeyAgreement.KeyAgreement;
   const signing = yield* ed25519Credentials;
   const identity = yield* makeServerIdentity({
     privateKey: signing.privateKey,
     certificateChain: signing.certificateChain,
     protocols: [h3, h2],
   });
-  const pairs = new Map<number, GroupPair>();
-  for (const group of [X25519, P256]) {
-    pairs.set(group, yield* agreement.generateKeyPair(algorithmFor(group)));
-  }
-  return { agreement, identity, pairs, signing };
+  return { identity, signing };
 });
-
-const pairFor = (pairs: ReadonlyMap<number, GroupPair>, group: number) => {
-  const pair = pairs.get(group);
-  if (pair === undefined) throw new RangeError(`No client key pair for group ${group}.`);
-  return pair;
-};
 
 const only = <A>(items: readonly A[]) => {
   if (items.length !== 1) throw new RangeError(`Expected one event, got ${items.length}.`);
@@ -194,57 +143,23 @@ const completeEvent = (events: readonly ConnectionEvent[]) => {
   return event;
 };
 
-const sharedSecret = Effect.fnUntraced(function* (
-  agreement: Agreement,
-  pair: GroupPair,
-  serverHello: Uint8Array,
-) {
-  const peer = yield* KeyAgreement.publicKey(
-    pair.publicKey.algorithm,
-    serverHello.slice(SERVER_SHARE_OFFSET),
-  );
-  return yield* agreement.deriveSharedSecret(pair.privateKey, peer);
-});
-
 /** The client side of one handshake: the server's identity, and the key share it answers with. */
-interface Client {
+interface Side extends Client {
   readonly identity: ServerIdentity;
-  readonly agreement: Agreement;
-  readonly pair: GroupPair;
-  readonly key: Uint8Array;
 }
 
 /** What driving a connection to the state a case tests can fail with. */
 type SetupError = HandshakeError | CryptoError.CryptoError;
 
-/** A client with an X25519 key share. */
-const client = Effect.fnUntraced(function* () {
-  const { agreement, identity, pairs } = yield* fixture();
-  const pair = pairFor(pairs, X25519);
-  return { agreement, identity, pair, key: yield* KeyAgreement.toBytes(pair.publicKey) };
-});
-
-/** The client's view of the keys the server's flight implies, and the Finished it answers with. */
-const handshakeProof = Effect.fnUntraced(function* (
-  { agreement, pair }: Client,
-  flight: ServerFlightEvent,
-  before: readonly Uint8Array[],
-) {
-  const keys = yield* handshakeKeys(
-    yield* sharedSecret(agreement, pair, flight.initial),
-    yield* hash(...before, flight.initial),
-  );
-  const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
-  return {
-    keys,
-    application: yield* keys.application(throughHandshake),
-    finished: frame(20, [...(yield* serverFinished(keys.handshake.client, throughHandshake))]),
-  };
+/** The client side of one handshake, with an X25519 key share. */
+const makeSide = Effect.fnUntraced(function* () {
+  const { identity } = yield* fixture();
+  return { identity, ...(yield* makeClient(X25519)) };
 });
 
 interface Flow {
   readonly name: string;
-  readonly group: number;
+  readonly group: Group;
   readonly groups: readonly number[];
   readonly retry: boolean;
 }
@@ -272,13 +187,12 @@ const FLOWS: readonly Flow[] = [
  * It overwrites each buffer it passes in, so the checks also prove the connection copied them.
  */
 const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
-  const { agreement, identity, pairs, signing } = yield* fixture();
-  const pair = pairFor(pairs, flow.group);
-  const key = yield* KeyAgreement.toBytes(pair.publicKey);
+  const { identity, signing } = yield* fixture();
+  const side = yield* makeClient(flow.group);
   const serverParameters = SERVER_PARAMETERS.slice();
   const connection = createServerConnection(identity, serverParameters);
   serverParameters.fill(0);
-  const first = hello(flow.groups, flow.retry ? [] : [[flow.group, key]]);
+  const first = flow.retry ? hello(flow.groups, []) : offer(side, flow.groups);
   const firstBytes = first.slice();
   yield* connection.read(first);
   first.fill(0);
@@ -289,7 +203,7 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
     const retry = initialEvent(opened);
     expect(retry.initial).toEqual(helloRetryRequest(flow.group));
     expect(retry.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
-    const second = hello(flow.groups, [[flow.group, key]]);
+    const second = offer(side, flow.groups);
     const secondBytes = second.slice();
     yield* connection.read(second);
     second.fill(0);
@@ -302,7 +216,7 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(flight.protocol).toEqual(h3);
   expect(flight.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
   expect(flight.handshake.slice(0, encryptedExtensions.length)).toEqual(encryptedExtensions);
-  const derived = yield* handshakeProof({ agreement, identity, pair, key }, flight, before);
+  const derived = yield* clientProof(side, flight, before);
   expect(derived.keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
   const { prefix, proof, finished } = splitFlight(flight.handshake);
   expect(proof.slice(0, 8)).toEqual(
@@ -335,11 +249,10 @@ for (const flow of FLOWS) {
 
 it.effect("serializes two reads of the same retried ClientHello and keeps both events", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
+    const { identity } = yield* fixture();
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     yield* connection.read(hello([P256, X25519], []));
-    const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
-    const second = hello([P256, X25519], [[X25519, key]]);
+    const second = offer(yield* makeClient(X25519), [P256, X25519]);
     const attempts = yield* Effect.all(
       [Effect.result(connection.read(second)), Effect.result(connection.read(second))],
       { concurrency: 2 },
@@ -354,12 +267,11 @@ it.effect("serializes two reads of the same retried ClientHello and keeps both e
 
 it.effect("keeps a failed connection failed", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
-    const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
+    const { identity } = yield* fixture();
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     const failure = yield* Effect.flip(connection.read(Uint8Array.of(24, 0, 0, 0)));
     expect(failure).toMatchObject({ _tag: "TlsAlert", description: 10 });
-    const message = hello([X25519], [[X25519, key]]);
+    const message = offer(yield* makeClient(X25519), [X25519]);
     expect(yield* Effect.flip(connection.read(message))).toMatchObject({ description: 10 });
     expect(yield* connection.output).toEqual([]);
   }).pipe(Effect.provide(tlsLayer)),
@@ -381,10 +293,9 @@ it.effect("rejects a second ClientHello that still has no share", () =>
 
 it.effect("ends the connection when a read is interrupted while it signs", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
+    const { identity } = yield* fixture();
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
-    const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
-    const message = hello([X25519], [[X25519, key]]);
+    const message = offer(yield* makeClient(X25519), [X25519]);
     const started = yield* Deferred.make<void>();
     const gate = yield* Deferred.make<void>();
     const paused = Layer.effect(
@@ -408,8 +319,8 @@ it.effect("ends the connection when a read is interrupted while it signs", () =>
 );
 
 /** A connection that has read nothing yet. */
-const fresh = (client: Client) =>
-  Effect.succeed(createServerConnection(client.identity, SERVER_PARAMETERS.slice()));
+const fresh = (side: Side) =>
+  Effect.succeed(createServerConnection(side.identity, SERVER_PARAMETERS.slice()));
 
 /** Reads one message and drains the events it produced. */
 const exchange = (connection: ServerConnection, message: Uint8Array) =>
@@ -419,7 +330,7 @@ const exchange = (connection: ServerConnection, message: Uint8Array) =>
 const unexpected = () => Uint8Array.of(KEY_UPDATE, 0, 0, 0);
 
 /** A ClientHello with a usable X25519 share. */
-const shared = (client: Client) => hello([X25519], [[X25519, client.key]]);
+const shared = (side: Side) => offer(side, [X25519]);
 
 /** A ClientHello that lists a group it does not share, so the server asks for a retry. */
 const unshared = () => hello([P256, X25519], []);
@@ -428,31 +339,31 @@ const unshared = () => hello([P256, X25519], []);
 const unsupported = () => hello([P384], []);
 
 /** The ClientHello that answers a HelloRetryRequest for X25519. */
-const answeredHello = (client: Client) => hello([P256, X25519], [[X25519, client.key]]);
+const answeredHello = (side: Side) => offer(side, [P256, X25519]);
 
 /** A Finished whose verify_data cannot match the transcript. */
 const wrongFinished = () => frame(20, [...new Uint8Array(32)]);
 
 /** Reaches the state after a HelloRetryRequest. */
-const retried = (client: Client) =>
-  fresh(client).pipe(Effect.tap((connection) => exchange(connection, unshared())));
+const retried = (side: Side) =>
+  fresh(side).pipe(Effect.tap((connection) => exchange(connection, unshared())));
 
 /** Reaches the state after the server has sent its flight. */
-const answered = (client: Client) =>
-  fresh(client).pipe(Effect.tap((connection) => exchange(connection, shared(client))));
+const answered = (side: Side) =>
+  fresh(side).pipe(Effect.tap((connection) => exchange(connection, shared(side))));
 
 /** Reaches the completed handshake. */
-const completed = Effect.fnUntraced(function* (client: Client) {
-  const connection = yield* fresh(client);
-  const first = shared(client);
+const completed = Effect.fnUntraced(function* (side: Side) {
+  const connection = yield* fresh(side);
+  const first = shared(side);
   const flight = flightEvent(yield* exchange(connection, first));
-  yield* exchange(connection, (yield* handshakeProof(client, flight, [first])).finished);
+  yield* exchange(connection, (yield* clientProof(side, flight, [first])).finished);
   return connection;
 });
 
 /** Reaches the state a failed read leaves behind. */
-const failed = (client: Client) =>
-  fresh(client).pipe(
+const failed = (side: Side) =>
+  fresh(side).pipe(
     Effect.tap((connection) =>
       Effect.flatMap(Effect.result(connection.read(unexpected())), (read) =>
         Result.isFailure(read)
@@ -469,9 +380,9 @@ interface Case {
   /** The message the case reads. */
   readonly name: string;
   /** Drives a fresh connection to the state the case tests. */
-  readonly reach: (client: Client) => Effect.Effect<ServerConnection, SetupError, TlsCrypto>;
+  readonly reach: (side: Side) => Effect.Effect<ServerConnection, SetupError, TlsCrypto>;
   /** The complete handshake message the case reads. */
-  readonly message: (client: Client) => Uint8Array;
+  readonly message: (side: Side) => Uint8Array;
   /** The event tags the read produces, or the alert it fails with. */
   readonly outcome: { readonly events: readonly string[] } | { readonly alert: number };
 }
@@ -560,7 +471,7 @@ const CASES: readonly Case[] = [
 for (const testCase of CASES) {
   it.effect(`${testCase.reached}, ${testCase.name}`, () =>
     Effect.gen(function* () {
-      const side = yield* client();
+      const side = yield* makeSide();
       const connection = yield* testCase.reach(side);
       const read = yield* Effect.result(connection.read(testCase.message(side)));
       const { outcome } = testCase;
@@ -584,7 +495,7 @@ for (const type of [20, KEY_UPDATE]) {
     for (const actual of [31, 32, 33]) {
       it.effect(`checks a type ${type} message of ${actual} bytes that declares ${declared}`, () =>
         Effect.gen(function* () {
-          const connection = yield* answered(yield* client());
+          const connection = yield* answered(yield* makeSide());
           const message = Uint8Array.of(type, 0, 0, declared, ...new Uint8Array(actual).fill(7));
           const whole = declared === 32 && actual === 32;
           const description = type === KEY_UPDATE ? 10 : whole ? 51 : 50;
@@ -599,7 +510,7 @@ for (const type of [20, KEY_UPDATE]) {
 
 it.effect("ends a completed connection when another message arrives", () =>
   Effect.gen(function* () {
-    const connection = yield* completed(yield* client());
+    const connection = yield* completed(yield* makeSide());
     const first = yield* Effect.flip(connection.read(unexpected()));
     const second = yield* Effect.flip(connection.read(unexpected()));
     expect([first.message, second.message]).toEqual([
