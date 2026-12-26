@@ -9,6 +9,7 @@ import {
 } from "../../core/src/testing/credentials";
 import { tlsLayer } from "@natewong1313/tls-ts-effect-sdk";
 import {
+  CipherSuite,
   createServerConnection,
   InvalidServerIdentity,
   makeServerIdentity,
@@ -137,4 +138,35 @@ it("rejects mixed host bindings and copies each name before key import", async (
     encode(standard().set(0, [0, name.length + 3, 0, 0, name.length, ...name])),
   );
   expect(connection.output()).toHaveLength(1);
+});
+
+it("keeps the configured suite order through retry and enforces the Finished length", async () => {
+  const input = await options(cases[0]);
+  const cipherSuites = [CipherSuite.Aes256GcmSha384, CipherSuite.Aes128GcmSha256];
+  const identity = makeServerIdentity({ ...input, cipherSuites });
+  cipherSuites.reverse();
+  const connection = createServerConnection(await identity, Uint8Array.of(9));
+  const hello = (extensions: ReturnType<typeof standard>) =>
+    encode(extensions, new Uint8Array(), [0x1301, 0x1302]);
+  await connection.read(hello(standard().set(51, [0, 0])));
+  expect(connection.output()).toMatchObject([{ cipherSuite: 0x1302 }]);
+  await connection.read(hello(standard()));
+  const [flight] = connection.output();
+  if (!("handshake" in flight)) throw new Error("Expected a server flight.");
+  expect(flight.cipherSuite).toBe(0x1302);
+  expect(flight.handshakeSecrets.value().server).toHaveLength(48);
+  await expect(
+    connection.read(Uint8Array.of(20, 0, 0, 32, ...new Uint8Array(32))),
+  ).rejects.toMatchObject({ description: 50 });
+});
+
+it("defaults to AES-128 and rejects an empty suite list", async () => {
+  const input = await options(cases[0]);
+  await expect(makeServerIdentity({ ...input, cipherSuites: [] })).rejects.toBeInstanceOf(
+    InvalidServerIdentity,
+  );
+  const connection = createServerConnection(await makeServerIdentity(input), Uint8Array.of(9));
+  await expect(
+    connection.read(encode(standard(), new Uint8Array(), [0x1302])),
+  ).rejects.toMatchObject({ description: 40 });
 });

@@ -2,6 +2,7 @@
 import { Array as Arr, Effect, ManagedRuntime, Option, Redacted } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
+  CipherSuite,
   ConnectionEvent as EffectConnectionEvent,
   createServerConnection as createEffectConnection,
   type ServerIdentity as EffectServerIdentity,
@@ -10,6 +11,8 @@ import {
   type ServerKeyAlgorithm,
   tlsLayer,
 } from "@natewong1313/tls-ts-effect-sdk";
+
+export { CipherSuite };
 
 const inspectSymbol: unique symbol = Symbol.for("nodejs.util.inspect.custom");
 
@@ -57,6 +60,8 @@ export interface TrafficSecrets {
 export interface InitialEvent {
   /** The HelloRetryRequest message, to send in Initial packets. */
   readonly initial: Uint8Array;
+  /** The cipher suite the retry names, and the ServerHello will use (RFC 8446 §4.1.4). */
+  readonly cipherSuite: CipherSuite;
   /**
    * The client's encoded transport parameters.
    *
@@ -71,6 +76,8 @@ export interface ServerFlightEvent {
   readonly initial: Uint8Array;
   /** EncryptedExtensions through Finished, to send in Handshake packets. */
   readonly handshake: Uint8Array;
+  /** The negotiated cipher suite (RFC 8446 §4.1.3). */
+  readonly cipherSuite: CipherSuite;
   /** The negotiated ALPN name. */
   readonly protocol: Uint8Array;
   /**
@@ -120,16 +127,22 @@ export interface ServerNamedCredentialOptions extends ServerCredentialOptions {
   readonly serverName: string;
 }
 
-/** What a caller chooses about a server with one certificate chain. */
-export interface ServerIdentityOptions extends ServerCredentialOptions {
+interface ServerPreferences {
   /** ALPN names in order of preference, each 1 to 255 bytes. */
   readonly protocols: readonly Uint8Array[];
+  /**
+   * The cipher suites to negotiate, in server preference order.
+   *
+   * Omit it for TLS_AES_128_GCM_SHA256 alone. Each entry must be a `CipherSuite` code.
+   */
+  readonly cipherSuites?: readonly CipherSuite[];
 }
 
+/** What a caller chooses about a server with one certificate chain. */
+export interface ServerIdentityOptions extends ServerCredentialOptions, ServerPreferences {}
+
 /** What a caller chooses about a server that tries several certificate chains. */
-export interface ServerCredentialsOptions {
-  /** ALPN names in order of preference, each 1 to 255 bytes. */
-  readonly protocols: readonly Uint8Array[];
+export interface ServerCredentialsOptions extends ServerPreferences {
   /**
    * At least one certificate chain and its key, in the order the server tries them.
    *
@@ -139,9 +152,7 @@ export interface ServerCredentialsOptions {
 }
 
 /** What a caller chooses about a server that selects a credential by server_name (RFC 6066 §3). */
-export interface ServerNamedCredentialsOptions {
-  /** ALPN names in order of preference, each 1 to 255 bytes. */
-  readonly protocols: readonly Uint8Array[];
+export interface ServerNamedCredentialsOptions extends ServerPreferences {
   /**
    * At least one hostname-bound credential, in server preference order.
    *
@@ -298,7 +309,8 @@ const prepareCredential = (
  * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
  * client offers. A named list requires server_name and selects only among the credentials bound to
  * the hostname it carries. The key may be non-extractable, but it must be a private key with the
- * `sign` usage. A failure is an `InvalidServerIdentity`.
+ * `sign` usage. A failure, including a cipher suite this server cannot run, is an
+ * `InvalidServerIdentity`.
  */
 export const makeServerIdentity = async (
   options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
@@ -306,6 +318,7 @@ export const makeServerIdentity = async (
   const configured = credentialOptions(options);
   const credentials = configured.map(prepareCredential);
   const names = options.protocols.map((protocol) => Uint8Array.from(protocol));
+  const suites = options.cipherSuites === undefined ? undefined : [...options.cipherSuites];
   if (!Arr.isArrayNonEmpty(credentials)) {
     throw invalid("it needs at least one credential.");
   }
@@ -322,7 +335,11 @@ export const makeServerIdentity = async (
             ),
           ),
       );
-      return yield* makeEffectIdentity({ credentials: coreCredentials, protocols: names });
+      return yield* makeEffectIdentity({
+        credentials: coreCredentials,
+        protocols: names,
+        ...(suites === undefined ? {} : { cipherSuites: suites }),
+      });
     }).pipe(
       Effect.catchTags({
         CryptoError: () =>
@@ -346,13 +363,15 @@ const coreIdentity = (identity: ServerIdentity) => {
 /** Maps one core event, turning each redacted secret into a `Secret`. */
 const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
   EffectConnectionEvent.$match(event, {
-    Initial: ({ initial, peerTransportParameters }): InitialEvent => ({
+    Initial: ({ initial, cipherSuite, peerTransportParameters }): InitialEvent => ({
       initial,
+      cipherSuite,
       peerTransportParameters,
     }),
     ServerFlight: ({
       initial,
       handshake,
+      cipherSuite,
       protocol,
       peerTransportParameters,
       handshakeSecrets,
@@ -360,6 +379,7 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
     }): ServerFlightEvent => ({
       initial,
       handshake,
+      cipherSuite,
       protocol,
       peerTransportParameters,
       handshakeSecrets: new Secret<TrafficSecrets>(Redacted.value(handshakeSecrets)),

@@ -119,14 +119,18 @@ export const fields = (group: number, key: Uint8Array, params: Uint8Array, proto
  *
  * It shares no code with `wire.ts`, so the tests compare the parser against an independent encoder.
  */
-export const encode = (extensions: Iterable<[number, number[]]>, session = new Uint8Array(0)) =>
+export const encode = (
+  extensions: Iterable<[number, number[]]>,
+  session = new Uint8Array(0),
+  suites: readonly number[] = [0x1301],
+) =>
   frame(1, [
     3,
     3,
     ...new Uint8Array(32),
     session.length,
     ...session,
-    ...list([19, 1]),
+    ...list(suites.flatMap(word)),
     1,
     0,
     ...list(Array.from(extensions, ([id, data]) => [...word(id), ...list(data)]).flat()),

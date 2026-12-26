@@ -29,8 +29,18 @@ export type ExtensionType = (typeof ExtensionType)[keyof typeof ExtensionType];
 /** What TLS 1.3 puts in the version fields that middleboxes read (RFC 8446 §4.1.2). */
 export const LEGACY_VERSION = 0x0303;
 export const TLS_1_3 = 0x0304;
-export const TLS_AES_128_GCM_SHA256 = 0x1301;
 export const NULL_COMPRESSION = 0;
+
+/** The cipher suites a caller can configure (RFC 8446 Appendix B.4). */
+export const CipherSuite = {
+  Aes128GcmSha256: 0x1301,
+  Aes256GcmSha384: 0x1302,
+} as const;
+
+export type CipherSuite = (typeof CipherSuite)[keyof typeof CipherSuite];
+
+/** The cipher suites this server can run (RFC 8446 Appendix B.4). */
+export const SUPPORTED_CIPHER_SUITES = Object.values(CipherSuite);
 
 /** Bytes in a length prefix. */
 export type Width = 1 | 2 | 3;

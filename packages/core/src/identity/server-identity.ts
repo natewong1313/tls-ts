@@ -1,7 +1,7 @@
 import { Array as Arr, Effect, Option, Result } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
 import { InvalidServerIdentity } from "../errors";
-import { HandshakeType } from "../wire/codes";
+import { CipherSuite, HandshakeType, SUPPORTED_CIPHER_SUITES } from "../wire/codes";
 import { join, message, snapshot, u16, vector } from "../wire/writer";
 import { validateCredentials } from "./credentials";
 import { normalizeHostname } from "./hostname";
@@ -24,16 +24,22 @@ export interface ServerNamedCredentialOptions extends ServerCredentialOptions {
   readonly serverName: string;
 }
 
-/** What a caller chooses about a server with one certificate chain. */
-export interface ServerIdentityOptions extends ServerCredentialOptions {
+interface ServerPreferences {
   /** ALPN names in order of preference, each 1 to 255 bytes. */
   readonly protocols: readonly Uint8Array[];
+  /**
+   * The cipher suites to negotiate, in server preference order.
+   *
+   * Omit it for TLS_AES_128_GCM_SHA256 alone. Each entry must be a `CipherSuite` code.
+   */
+  readonly cipherSuites?: readonly CipherSuite[];
 }
 
+/** What a caller chooses about a server with one certificate chain. */
+export interface ServerIdentityOptions extends ServerCredentialOptions, ServerPreferences {}
+
 /** What a caller chooses about a server that tries several certificate chains. */
-export interface ServerCredentialsOptions {
-  /** ALPN names in order of preference, each 1 to 255 bytes. */
-  readonly protocols: readonly Uint8Array[];
+export interface ServerCredentialsOptions extends ServerPreferences {
   /**
    * At least one certificate chain and its key, in the order the server tries them.
    *
@@ -43,9 +49,7 @@ export interface ServerCredentialsOptions {
 }
 
 /** What a caller chooses about a server that selects a credential by server_name (RFC 6066 §3). */
-export interface ServerNamedCredentialsOptions {
-  /** ALPN names in order of preference, each 1 to 255 bytes. */
-  readonly protocols: readonly Uint8Array[];
+export interface ServerNamedCredentialsOptions extends ServerPreferences {
   /**
    * At least one hostname-bound credential, in server preference order.
    *
@@ -72,6 +76,8 @@ export interface ServerCredential {
 export interface SigningIdentity {
   /** ALPN names in order of preference. */
   readonly protocols: readonly Uint8Array[];
+  /** Cipher suites in server preference order, each one this server can run. */
+  readonly cipherSuites: readonly CipherSuite[];
   /** At least one credential, in server preference order. */
   readonly credentials: readonly [ServerCredential, ...ServerCredential[]];
   /** The credential positions that serve each hostname, when the configuration is named. */
@@ -104,6 +110,9 @@ export const credentialAt = (identity: SigningIdentity, index: number): ServerCr
   return credential;
 };
 
+/** What a configuration without a `cipherSuites` list negotiates (RFC 8446 §9.1). */
+const DEFAULT_CIPHER_SUITES: readonly CipherSuite[] = [CipherSuite.Aes128GcmSha256];
+
 const MIN_RSA_BITS = 2048;
 
 const isServable = (algorithm: ServerKeyAlgorithm) =>
@@ -114,6 +123,21 @@ const isServable = (algorithm: ServerKeyAlgorithm) =>
 
 const invalid = (reason: string) =>
   new InvalidServerIdentity({ message: `Cannot serve this identity: ${reason}` });
+
+/** The suites a configuration negotiates, copied and checked against the ones this server can run. */
+const configuredSuites = (codes: readonly number[] | undefined) => {
+  const suites: CipherSuite[] = [];
+  for (const code of codes ?? DEFAULT_CIPHER_SUITES) {
+    const suite = SUPPORTED_CIPHER_SUITES.find((candidate) => candidate === code);
+    if (suite === undefined) {
+      return Result.fail(invalid(`it cannot serve cipher suite ${code}.`));
+    }
+    suites.push(suite);
+  }
+  return suites.length === 0
+    ? Result.fail(invalid("it needs at least one cipher suite."))
+    : Result.succeed<readonly CipherSuite[]>(suites);
+};
 
 const encodeCertificate = (chain: readonly Uint8Array[]) => {
   const requestContext = vector(1);
@@ -198,8 +222,8 @@ const makeCredential = Effect.fnUntraced(function* ({
  * A caller gives one credential pair, a nonempty list in server order, or a nonempty list bound to
  * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
  * client offers. A named list requires server_name and selects only among the credentials bound to
- * the hostname it carries. Credentials, hostnames or ALPN names it cannot serve fail with
- * `InvalidServerIdentity`.
+ * the hostname it carries. Credentials, hostnames, ALPN names or cipher suites it cannot serve fail
+ * with `InvalidServerIdentity`.
  */
 export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* (
   options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
@@ -213,7 +237,9 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
   if (names.length === 0 || names.some(({ length }) => length < 1 || length > 255)) {
     return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
   }
+  const suites = configuredSuites(options.cipherSuites);
   const hosts = yield* Effect.fromResult(hostIndex(configured));
+  const cipherSuites = yield* Effect.fromResult(suites);
   for (const { privateKey, certificateChain } of credentials) {
     if (!isServable(privateKey.algorithm)) {
       return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
@@ -227,7 +253,12 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
     }
   }
   const checked = yield* Effect.forEach(credentials, makeCredential);
-  const signing: SigningIdentity = { protocols: names, credentials: checked, hosts };
+  const signing: SigningIdentity = {
+    protocols: names,
+    cipherSuites,
+    credentials: checked,
+    hosts,
+  };
   const identity: ServerIdentity = { [SigningIdentityId]: signing };
   return Object.freeze(identity);
 });

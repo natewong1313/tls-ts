@@ -150,6 +150,7 @@ const retriedShare = (group: NamedGroup, shares: ReadonlyMap<number, Uint8Array>
  *
  * RFC 8446 §4.1.2 binds the client to resend the first ClientHello, changing only its key shares,
  * `early_data`, `pre_shared_key` identities and ages, padding, and a `cookie` the server provided.
+ * The cipher suites must repeat byte for byte, so the suite the first ClientHello selected stays.
  * This server sends no cookie, so it refuses one, and it compares every other extension byte for
  * byte, which rustls does not: a changed `quic_transport_parameters` would contradict the values the
  * caller may already have given QUIC (RFC 9001 §8.2).
@@ -166,6 +167,7 @@ export const parseSecondHello = (
     yield* checkUnchanged(opening.hello, second);
     return {
       share,
+      suite: opening.suite,
       protocol,
       transportParameters,
       credential: opening.credential,

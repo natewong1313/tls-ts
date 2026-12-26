@@ -3,6 +3,7 @@ import { Deferred, Effect, Fiber, Layer, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
+  CipherSuite,
   type ConnectionEvent,
   createServerConnection,
   type HandshakeError,
@@ -13,7 +14,6 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { sha256Schedule } from "./handshake/schedule";
 import { ed25519Credentials } from "./testing/credentials";
 import {
   type ClientHelloFields,
@@ -25,6 +25,7 @@ import {
   list,
   word,
 } from "./testing/client-hello";
+import { suiteFor } from "./handshake/schedule";
 
 type GroupAlgorithm = KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
 type GroupPair = KeyAgreement.KeyPair<GroupAlgorithm>;
@@ -36,7 +37,6 @@ const P256 = 23;
 const P384 = 24;
 /** A handshake type no state accepts. */
 const KEY_UPDATE = 24;
-const FINISHED_LENGTH = 36;
 /** The client's encoded transport parameters, carried in its ClientHello. */
 const CLIENT_PARAMETERS = Uint8Array.of(7);
 
@@ -80,27 +80,36 @@ const CLIENT_HELLO = {
   extra: [],
 } satisfies Omit<ClientHelloFields, "groups" | "shares">;
 
-/**
- * A ClientHello that offers h2, then h3, sends `shares`, and lists `groups` in the client's
- * preference order.
- */
-const hello = (groups: readonly number[], shares: readonly KeyShare[]) =>
-  clientHello({ ...CLIENT_HELLO, groups, shares });
+/** The suites a ClientHello offers when a case does not say. */
+const AES128 = [CipherSuite.Aes128GcmSha256];
+
+/** Both suites this server can run, so its configuration decides between them. */
+const BOTH_SUITES = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384];
 
 /**
- * The HelloRetryRequest that asks for `group`.
+ * A ClientHello that offers h2, then h3, sends `shares`, lists `groups` in the client's
+ * preference order, and offers `suites`.
+ */
+const hello = (
+  groups: readonly number[],
+  shares: readonly KeyShare[],
+  suites: readonly CipherSuite[] = AES128,
+) => clientHello({ ...CLIENT_HELLO, suites, groups, shares });
+
+/**
+ * The HelloRetryRequest that asks for `group` under `suite`.
  *
  * It shares the ServerHello layout (RFC 8446 §4.1.3) and carries only the two extensions a retry
  * needs: supported_versions and key_share (RFC 8446 §4.1.4).
  */
-const helloRetryRequest = (group: number) =>
+const helloRetryRequest = (group: number, suite: CipherSuite) =>
   frame(2, [
     3,
     3,
     ...HELLO_RETRY_REQUEST_RANDOM,
     0,
-    0x13,
-    0x01,
+    suite >> 8,
+    suite & 0xff,
     0,
     ...list([0, 43, 0, 2, 3, 4, 0, 51, 0, 2, ...word(group)]),
   ]);
@@ -126,16 +135,16 @@ const signedContent = (transcriptHash: Uint8Array) =>
  *
  * It walks the handshake headers, so it shares no code with `wire.ts`.
  */
-const splitFlight = (handshake: Uint8Array) => {
+const splitFlight = (handshake: Uint8Array, finishedLength: number) => {
   const next = (offset: number) => offset + 4 + code24(handshake.subarray(offset + 1));
   const start = next(next(0));
   const end = next(start);
-  const finished = handshake.slice(-FINISHED_LENGTH);
+  const finished = handshake.slice(-finishedLength);
   if (
     handshake[start] !== 15 ||
-    end !== handshake.length - FINISHED_LENGTH ||
+    end !== handshake.length - finishedLength ||
     finished[0] !== 20 ||
-    code24(finished.subarray(1)) !== 32
+    code24(finished.subarray(1)) !== finishedLength - 4
   ) {
     throw new TypeError(
       "The flight is not EncryptedExtensions, Certificate, CertificateVerify, Finished.",
@@ -144,13 +153,14 @@ const splitFlight = (handshake: Uint8Array) => {
   return { prefix: handshake.slice(0, start), proof: handshake.slice(start, end), finished };
 };
 
-const fixture = Effect.fnUntraced(function* () {
+const fixture = Effect.fnUntraced(function* (cipherSuites: readonly CipherSuite[]) {
   const agreement = yield* KeyAgreement.KeyAgreement;
   const signing = yield* ed25519Credentials;
   const identity = yield* makeServerIdentity({
     privateKey: signing.privateKey,
     certificateChain: signing.certificateChain,
     protocols: [h3, h2],
+    cipherSuites,
   });
   const pairs = new Map<number, GroupPair>();
   for (const group of [X25519, P256]) {
@@ -217,9 +227,9 @@ interface Client {
 /** What driving a connection to the state a case tests can fail with. */
 type SetupError = HandshakeError | CryptoError.CryptoError;
 
-/** A client with an X25519 key share. */
+/** A client with an X25519 key share, and a server that runs AES-128 alone. */
 const client = Effect.fnUntraced(function* () {
-  const { agreement, identity, pairs } = yield* fixture();
+  const { agreement, identity, pairs } = yield* fixture(AES128);
   const pair = pairFor(pairs, X25519);
   return { agreement, identity, pair, key: yield* KeyAgreement.toBytes(pair.publicKey) };
 });
@@ -230,16 +240,17 @@ const handshakeProof = Effect.fnUntraced(function* (
   flight: ServerFlightEvent,
   before: readonly Uint8Array[],
 ) {
-  const keys = yield* sha256Schedule.handshakeKeys(
+  const { schedule } = suiteFor(flight.cipherSuite);
+  const keys = yield* schedule.handshakeKeys(
     yield* sharedSecret(agreement, pair, flight.initial),
-    yield* sha256Schedule.hash(...before, flight.initial),
+    yield* schedule.hash(...before, flight.initial),
   );
-  const throughHandshake = yield* sha256Schedule.hash(...before, flight.initial, flight.handshake);
+  const throughHandshake = yield* schedule.hash(...before, flight.initial, flight.handshake);
   return {
     keys,
     application: yield* keys.application(throughHandshake),
     finished: frame(20, [
-      ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
+      ...(yield* schedule.serverFinished(keys.handshake.client, throughHandshake)),
     ]),
   };
 });
@@ -249,22 +260,58 @@ interface Flow {
   readonly group: number;
   readonly groups: readonly number[];
   readonly retry: boolean;
+  readonly suite: CipherSuite;
+  readonly suites: readonly CipherSuite[];
 }
 
 const FLOWS: readonly Flow[] = [
-  { name: "an X25519 share", group: X25519, groups: [X25519], retry: false },
-  { name: "a P-256 share", group: P256, groups: [P256], retry: false },
+  {
+    name: "an X25519 share",
+    group: X25519,
+    groups: [X25519],
+    retry: false,
+    suite: CipherSuite.Aes128GcmSha256,
+    suites: AES128,
+  },
+  {
+    name: "a P-256 share",
+    group: P256,
+    groups: [P256],
+    retry: false,
+    suite: CipherSuite.Aes128GcmSha256,
+    suites: AES128,
+  },
   {
     name: "an X25519 share after a HelloRetryRequest",
     group: X25519,
     groups: [P256, X25519],
     retry: true,
+    suite: CipherSuite.Aes128GcmSha256,
+    suites: AES128,
   },
   {
     name: "a P-256 share after a HelloRetryRequest",
     group: P256,
     groups: [P256],
     retry: true,
+    suite: CipherSuite.Aes128GcmSha256,
+    suites: AES128,
+  },
+  {
+    name: "an X25519 share under AES-256",
+    group: X25519,
+    groups: [X25519],
+    retry: false,
+    suite: CipherSuite.Aes256GcmSha384,
+    suites: BOTH_SUITES,
+  },
+  {
+    name: "a P-256 share under AES-256 after a HelloRetryRequest",
+    group: P256,
+    groups: [P256],
+    retry: true,
+    suite: CipherSuite.Aes256GcmSha384,
+    suites: BOTH_SUITES,
   },
 ];
 
@@ -274,13 +321,14 @@ const FLOWS: readonly Flow[] = [
  * It overwrites each buffer it passes in, so the checks also prove the connection copied them.
  */
 const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
-  const { agreement, identity, pairs, signing } = yield* fixture();
+  const { agreement, identity, pairs, signing } = yield* fixture([flow.suite]);
+  const { schedule } = suiteFor(flow.suite);
   const pair = pairFor(pairs, flow.group);
   const key = yield* KeyAgreement.toBytes(pair.publicKey);
   const serverParameters = SERVER_PARAMETERS.slice();
   const connection = createServerConnection(identity, serverParameters);
   serverParameters.fill(0);
-  const first = hello(flow.groups, flow.retry ? [] : [[flow.group, key]]);
+  const first = hello(flow.groups, flow.retry ? [] : [[flow.group, key]], flow.suites);
   const firstBytes = first.slice();
   yield* connection.read(first);
   first.fill(0);
@@ -289,36 +337,38 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   let before: readonly Uint8Array[];
   if (flow.retry) {
     const retry = initialEvent(opened);
-    expect(retry.initial).toEqual(helloRetryRequest(flow.group));
+    expect(retry.initial).toEqual(helloRetryRequest(flow.group, flow.suite));
+    expect(retry.cipherSuite).toBe(flow.suite);
     expect(retry.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
-    const second = hello(flow.groups, [[flow.group, key]]);
+    const second = hello(flow.groups, [[flow.group, key]], flow.suites);
     const secondBytes = second.slice();
     yield* connection.read(second);
     second.fill(0);
     flight = flightEvent(yield* connection.output);
-    before = [messageHash(yield* sha256Schedule.hash(firstBytes)), retry.initial, secondBytes];
+    before = [messageHash(yield* schedule.hash(firstBytes)), retry.initial, secondBytes];
   } else {
     flight = flightEvent(opened);
     before = [firstBytes];
   }
+  expect(flight.cipherSuite).toBe(flow.suite);
   expect(flight.protocol).toEqual(h3);
   expect(flight.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
   expect(flight.handshake.slice(0, encryptedExtensions.length)).toEqual(encryptedExtensions);
   const derived = yield* handshakeProof({ agreement, identity, pair, key }, flight, before);
   expect(derived.keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
-  const { prefix, proof, finished } = splitFlight(flight.handshake);
+  const { prefix, proof, finished } = splitFlight(flight.handshake, 4 + schedule.digestLength);
   expect(proof.slice(0, 8)).toEqual(
     Uint8Array.of(15, 0, 0, 68, ...ED25519_SIGNATURE_SCHEME, 0, 64),
   );
-  const signed = signedContent(yield* sha256Schedule.hash(...before, flight.initial, prefix));
+  const signed = signedContent(yield* schedule.hash(...before, flight.initial, prefix));
   expect(
     yield* Signature.Signature.use((signatures) =>
       signatures.verify(signing.publicKey, proof.slice(8), signed),
     ),
   ).toBe(true);
-  const serverTag = yield* sha256Schedule.serverFinished(
+  const serverTag = yield* schedule.serverFinished(
     derived.keys.handshake.server,
-    yield* sha256Schedule.hash(...before, flight.initial, prefix, proof),
+    yield* schedule.hash(...before, flight.initial, prefix, proof),
   );
   expect(finished).toEqual(frame(20, [...serverTag]));
   expect(Redacted.value(flight.serverApplicationSecret)).toEqual(derived.application.server);
@@ -337,7 +387,7 @@ for (const flow of FLOWS) {
 
 it.effect("serializes two reads of the same retried ClientHello and keeps both events", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
+    const { identity, pairs } = yield* fixture(AES128);
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     yield* connection.read(hello([P256, X25519], []));
     const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
@@ -356,7 +406,7 @@ it.effect("serializes two reads of the same retried ClientHello and keeps both e
 
 it.effect("keeps a failed connection failed", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
+    const { identity, pairs } = yield* fixture(AES128);
     const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     const failure = yield* Effect.flip(connection.read(Uint8Array.of(24, 0, 0, 0)));
@@ -369,7 +419,7 @@ it.effect("keeps a failed connection failed", () =>
 
 it.effect("rejects a second ClientHello that still has no share", () =>
   Effect.gen(function* () {
-    const { identity } = yield* fixture();
+    const { identity } = yield* fixture(AES128);
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     yield* connection.read(hello([P256, X25519], []));
     initialEvent(yield* connection.output);
@@ -383,7 +433,7 @@ it.effect("rejects a second ClientHello that still has no share", () =>
 
 it.effect("ends the connection when a read is interrupted while it signs", () =>
   Effect.gen(function* () {
-    const { identity, pairs } = yield* fixture();
+    const { identity, pairs } = yield* fixture(AES128);
     const connection = createServerConnection(identity, SERVER_PARAMETERS.slice());
     const key = yield* KeyAgreement.toBytes(pairFor(pairs, X25519).publicKey);
     const message = hello([X25519], [[X25519, key]]);
@@ -428,6 +478,10 @@ const unshared = () => hello([P256, X25519], []);
 
 /** A ClientHello that lists no group the server supports. */
 const unsupported = () => hello([P384], []);
+
+/** A ClientHello that offers only the suite a default configuration does not run. */
+const onlyAes256 = (client: Client) =>
+  hello([X25519], [[X25519, client.key]], [CipherSuite.Aes256GcmSha384]);
 
 /** The ClientHello that answers a HelloRetryRequest for X25519. */
 const answeredHello = (client: Client) => hello([P256, X25519], [[X25519, client.key]]);
@@ -499,6 +553,13 @@ const CASES: readonly Case[] = [
     name: "a ClientHello with no shared group",
     reach: fresh,
     message: unsupported,
+    outcome: { alert: 40 },
+  },
+  {
+    reached: "before any message",
+    name: "a ClientHello that shares no cipher suite",
+    reach: fresh,
+    message: onlyAes256,
     outcome: { alert: 40 },
   },
   {

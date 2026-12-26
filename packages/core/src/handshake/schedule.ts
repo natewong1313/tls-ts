@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { Digest, Mac } from "effect/crypto";
-import { HandshakeType } from "../wire/codes";
+import { CipherSuite, HandshakeType } from "../wire/codes";
 import { join, message, u16, vector } from "../wire/writer";
 
 /** The secrets each side protects its packets with, at one encryption level. */
@@ -97,3 +97,16 @@ export type KeySchedule = ReturnType<typeof makeSchedule>;
 export const sha256Schedule = makeSchedule(Mac.hmacSha256);
 
 export const sha384Schedule = makeSchedule(Mac.hmacSha384);
+
+/** A cipher suite this server can run, and the schedule its hash determines (RFC 8446 §7.1). */
+export interface SuiteSchedule {
+  readonly code: CipherSuite;
+  readonly schedule: KeySchedule;
+}
+
+const schedules = {
+  [CipherSuite.Aes128GcmSha256]: sha256Schedule,
+  [CipherSuite.Aes256GcmSha384]: sha384Schedule,
+} satisfies Record<CipherSuite, KeySchedule>;
+
+export const suiteFor = (code: CipherSuite): SuiteSchedule => ({ code, schedule: schedules[code] });

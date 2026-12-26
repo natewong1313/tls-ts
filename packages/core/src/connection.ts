@@ -8,7 +8,6 @@ import {
 } from "./handshake/server-flight";
 import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
-import { sha256Schedule } from "./handshake/schedule";
 import {
   credentialAt,
   type ServerIdentity,
@@ -16,7 +15,7 @@ import {
   signingIdentity,
 } from "./identity/server-identity";
 import type { TlsCrypto } from "./tls-layer";
-import { HandshakeType } from "./wire/codes";
+import { type CipherSuite, HandshakeType } from "./wire/codes";
 import { readMessage } from "./wire/reader";
 import { snapshot } from "./wire/writer";
 
@@ -24,6 +23,8 @@ import { snapshot } from "./wire/writer";
 interface InitialFields {
   /** The HelloRetryRequest message, to send in Initial packets. */
   readonly initial: Uint8Array;
+  /** The cipher suite the retry names, and the ServerHello will use (RFC 8446 §4.1.4). */
+  readonly cipherSuite: CipherSuite;
   /**
    * The client's encoded transport parameters.
    *
@@ -126,11 +127,12 @@ const answer = Effect.fnUntraced(function* (
 });
 
 const requestRetry = (first: Uint8Array, opening: RetryFields): Step => {
-  const retry = helloRetryRequest(opening.group);
+  const retry = helloRetryRequest(opening.group, opening.suite.code);
   return {
     next: State.Retried({ first, opening, retry }),
     event: ConnectionEvent.Initial({
       initial: snapshot(retry),
+      cipherSuite: opening.suite.code,
       peerTransportParameters: snapshot(opening.transportParameters),
     }),
   };
@@ -149,7 +151,8 @@ const readRetriedHello = Effect.fnUntraced(function* (
   second: Uint8Array,
 ) {
   const offer = yield* Effect.fromResult(parseSecondHello(opening, second, local.identity));
-  return yield* answer(local, offer, yield* sha256Schedule.retryTranscript(first, retry, second));
+  const transcript = yield* opening.suite.schedule.retryTranscript(first, retry, second);
+  return yield* answer(local, offer, transcript);
 });
 
 const verifyData = (message: Uint8Array, length: number) =>

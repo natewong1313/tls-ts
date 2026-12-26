@@ -4,17 +4,17 @@ import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
 import type { ServerCredential } from "../identity/server-identity";
 import {
+  type CipherSuite,
   ExtensionType,
   HandshakeType,
   LEGACY_VERSION,
   NULL_COMPRESSION,
   TLS_1_3,
-  TLS_AES_128_GCM_SHA256,
 } from "../wire/codes";
 import { extension, join, message, snapshot, u16, vector } from "../wire/writer";
 import type { NamedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
-import { sha256Schedule, type TrafficSecrets } from "./schedule";
+import type { KeySchedule, TrafficSecrets } from "./schedule";
 
 /**
  * The server's reply to a ClientHello.
@@ -26,6 +26,8 @@ export interface ServerFlight {
   readonly initial: Uint8Array;
   /** EncryptedExtensions through Finished, to send in Handshake packets. */
   readonly handshake: Uint8Array;
+  /** The negotiated cipher suite (RFC 8446 §4.1.3). */
+  readonly cipherSuite: CipherSuite;
   /** The negotiated ALPN name. */
   readonly protocol: Uint8Array;
   /**
@@ -88,14 +90,18 @@ const HELLO_RETRY_REQUEST_RANDOM = Result.getOrThrow(
 );
 
 /** Writes the layout ServerHello and HelloRetryRequest share (RFC 8446 §4.1.3). */
-const encodeServerHello = (random: Uint8Array, ...keyShare: readonly Uint8Array[]) => {
+const encodeServerHello = (
+  random: Uint8Array,
+  suite: CipherSuite,
+  ...keyShare: readonly Uint8Array[]
+) => {
   const emptySessionId = vector(1);
   return message(
     HandshakeType.ServerHello,
     u16(LEGACY_VERSION),
     random,
     emptySessionId,
-    u16(TLS_AES_128_GCM_SHA256),
+    u16(suite),
     Uint8Array.of(NULL_COMPRESSION),
     vector(
       2,
@@ -112,28 +118,29 @@ const encodeServerHello = (random: Uint8Array, ...keyShare: readonly Uint8Array[
  * compatibility mode that fills legacy_session_id, and QUIC validates the client's address in its
  * Retry, so this echoes an empty session ID and sends no cookie.
  */
-export const helloRetryRequest = (group: NamedGroup) =>
-  encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, u16(group.id));
+export const helloRetryRequest = (group: NamedGroup, suite: CipherSuite) =>
+  encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, suite, u16(group.id));
 
-const serverHello = (group: NamedGroup, publicKey: Uint8Array) =>
+const serverHello = (group: NamedGroup, suite: CipherSuite, publicKey: Uint8Array) =>
   Effect.map(
     SecureRandom.SecureRandom.use((source) => source.randomBytes(32)),
-    (random) => encodeServerHello(random, u16(group.id), vector(2, publicKey)),
+    (random) => encodeServerHello(random, suite, u16(group.id), vector(2, publicKey)),
   );
 
 /** Signs and authenticates everything sent so far, and returns the whole Handshake flight. */
 const authenticate = Effect.fnUntraced(function* (
   credential: ServerCredential,
+  schedule: KeySchedule,
   serverSecret: Uint8Array,
   hellos: Uint8Array,
   extensions: Uint8Array,
 ) {
   const unsigned = join(extensions, credential.certificate);
-  const proof = yield* credential.certificateVerify(yield* sha256Schedule.hash(hellos, unsigned));
+  const proof = yield* credential.certificateVerify(yield* schedule.hash(hellos, unsigned));
   const signed = join(unsigned, proof);
-  const verifyData = yield* sha256Schedule.serverFinished(
+  const verifyData = yield* schedule.serverFinished(
     serverSecret,
-    yield* sha256Schedule.hash(hellos, signed),
+    yield* schedule.hash(hellos, signed),
   );
   return join(signed, message(HandshakeType.Finished, verifyData));
 });
@@ -150,27 +157,35 @@ export const buildFlight = Effect.fnUntraced(function* (
   offer: ReadyFields,
   transcript: Uint8Array,
 ) {
+  const schedule = offer.suite.schedule;
   const extensions = encryptedExtensions(offer.protocol, transportParameters, offer.serverName);
   const { publicKey, shared } = yield* agreeOnSecret(offer.share);
-  const initial = yield* serverHello(offer.share.group, publicKey);
+  const initial = yield* serverHello(offer.share.group, offer.suite.code, publicKey);
 
   const hellos = join(transcript, initial);
-  const keys = yield* sha256Schedule.handshakeKeys(shared, yield* sha256Schedule.hash(hellos));
-  const handshake = yield* authenticate(credential, keys.handshake.server, hellos, extensions);
-  const transcriptHash = yield* sha256Schedule.hash(hellos, handshake);
+  const keys = yield* schedule.handshakeKeys(shared, yield* schedule.hash(hellos));
+  const handshake = yield* authenticate(
+    credential,
+    schedule,
+    keys.handshake.server,
+    hellos,
+    extensions,
+  );
+  const transcriptHash = yield* schedule.hash(hellos, handshake);
   const application = yield* keys.application(transcriptHash);
 
   const flight: ServerFlight = {
     initial,
     handshake,
+    cipherSuite: offer.suite.code,
     protocol: snapshot(offer.protocol),
     peerTransportParameters: snapshot(offer.transportParameters),
     handshakeSecrets: Redacted.make(keys.handshake),
     serverApplicationSecret: Redacted.make(application.server),
   };
   const pending: PendingFinished = {
-    verify: yield* sha256Schedule.clientVerifier(keys.handshake.client, transcriptHash),
-    verifyDataLength: sha256Schedule.digestLength,
+    verify: yield* schedule.clientVerifier(keys.handshake.client, transcriptHash),
+    verifyDataLength: schedule.digestLength,
     clientApplicationSecret: Redacted.make(application.client),
   };
   return { flight, pending };
