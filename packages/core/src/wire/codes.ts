@@ -35,6 +35,7 @@ export const NULL_COMPRESSION = 0;
 export const CipherSuite = {
   Aes128GcmSha256: 0x1301,
   Aes256GcmSha384: 0x1302,
+  ChaCha20Poly1305Sha256: 0x1303,
 } as const;
 
 export type CipherSuite = (typeof CipherSuite)[keyof typeof CipherSuite];

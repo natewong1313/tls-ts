@@ -6,7 +6,7 @@ import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
 import { CipherSuite } from "../wire/codes";
 import { encode, fields, h2, h3, list, standard, word } from "../testing/client-hello";
-import { suiteFor } from "./schedule";
+import { sha256Schedule, suiteFor } from "./schedule";
 
 const preferences = (
   signatureSchemes: readonly number[],
@@ -20,6 +20,7 @@ const preferences = (
 
 const AES128 = suiteFor(CipherSuite.Aes128GcmSha256);
 const AES256 = suiteFor(CipherSuite.Aes256GcmSha384);
+const CHACHA = suiteFor(CipherSuite.ChaCha20Poly1305Sha256);
 
 /** A ClientHello with the standard extensions that offers the cipher suites a case names. */
 const offering = (suites: readonly CipherSuite[]) => encode(standard(), new Uint8Array(), suites);
@@ -192,6 +193,28 @@ it("negotiates the server's preferred cipher suite the client offered (RFC 8446 
         AES128,
       ],
       ["only AES-256 configured", [CipherSuite.Aes256GcmSha384], both, AES256],
+      [
+        "a server that prefers ChaCha20-Poly1305",
+        [CipherSuite.ChaCha20Poly1305Sha256, CipherSuite.Aes128GcmSha256],
+        [CipherSuite.Aes128GcmSha256, CipherSuite.ChaCha20Poly1305Sha256],
+        CHACHA,
+      ],
+      [
+        "only ChaCha20-Poly1305 configured",
+        [CipherSuite.ChaCha20Poly1305Sha256],
+        [
+          CipherSuite.Aes128GcmSha256,
+          CipherSuite.Aes256GcmSha384,
+          CipherSuite.ChaCha20Poly1305Sha256,
+        ],
+        CHACHA,
+      ],
+      [
+        "a server that does not enable ChaCha20-Poly1305",
+        [CipherSuite.Aes128GcmSha256],
+        [CipherSuite.ChaCha20Poly1305Sha256, CipherSuite.Aes128GcmSha256],
+        AES128,
+      ],
     ];
   for (const [name, configured, offered, expected] of cases) {
     expect(selected(configured, offered), name).toEqual(expected);
@@ -199,9 +222,18 @@ it("negotiates the server's preferred cipher suite the client offered (RFC 8446 
 });
 
 it("rejects a ClientHello that shares no cipher suite with the server (RFC 8446 §4.1.2)", () => {
-  expect(selected([CipherSuite.Aes256GcmSha384], [CipherSuite.Aes128GcmSha256])).toMatchObject({
-    _tag: "TlsAlert",
-    description: 40,
+  for (const [configured, offered] of [
+    [[CipherSuite.Aes256GcmSha384], [CipherSuite.Aes128GcmSha256]],
+    [[CipherSuite.Aes128GcmSha256], [CipherSuite.ChaCha20Poly1305Sha256]],
+  ] as const) {
+    expect(selected(configured, offered)).toMatchObject({ _tag: "TlsAlert", description: 40 });
+  }
+});
+
+it("gives ChaCha20-Poly1305 the SHA-256 schedule (RFC 8446 Appendix B.4)", () => {
+  expect(suiteFor(CipherSuite.ChaCha20Poly1305Sha256)).toEqual({
+    code: 0x1303,
+    schedule: sha256Schedule,
   });
 });
 
