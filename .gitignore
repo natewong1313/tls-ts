@@ -15,9 +15,6 @@ dist-ssr
 # Local environment (Traits reads .env for provider credentials)
 .env
 
-# Claude Code settings for one machine, including MCP server approvals
-.claude/settings.local.json
-
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
