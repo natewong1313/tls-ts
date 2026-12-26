@@ -9,7 +9,7 @@ complete QUIC CRYPTO messages, including a HelloRetryRequest when the client omi
 | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | [ClientHello](../packages/core/src/handshake/client-hello.ts)               | Checks framing, TLS 1.3 offers, required extensions, duplicates and QUIC’s empty legacy session ID.                                                                                             | Expand malformed extension coverage and test more client implementations.                             |
 | Key exchange                                                                | X25519 and P-256, including HelloRetryRequest when the first ClientHello lists a supported group without a usable share.                                                                        | More client implementations that omit a share, and more groups.                                       |
-| [Cipher suite and key schedule](../packages/core/src/handshake/schedule.ts) | AES-128-GCM/SHA-256 by default. Enable AES-256-GCM/SHA-384 in `cipherSuites`. Server order decides. Both SDKs report the suite on retry and in the server flight.                               | ChaCha20-Poly1305 remains unsupported.                                                                |
+| [Cipher suite and key schedule](../packages/core/src/handshake/schedule.ts) | AES-128-GCM/SHA-256 by default. Enable AES-256-GCM/SHA-384 or ChaCha20-Poly1305/SHA-256 in `cipherSuites`. Server order decides. Both SDKs report the suite on retry and in the server flight.  | Automate live interoperability checks.                                                                |
 | [Server authentication](../packages/core/src/identity/server-identity.ts)   | Named credentials require an exact, case-insensitive SNI match. The first compatible key for that host signs. CertificateVerify supports ECDSA P-256/SHA-256, RSA-PSS-RSAE/SHA-256 and Ed25519. | The caller checks certificate names. Client authentication remains unsupported.                       |
 | ALPN and transport parameters                                               | Selects ALPN in server preference order. Requires and returns the peer’s parameter bytes and sends the server’s bytes in EncryptedExtensions.                                                   | QUIC must supply version-compatible ALPN choices and validate parameter contents and connection IDs.  |
 | [Finished](../packages/core/src/connection.ts)                              | Sends server Finished. Only the state the flight leaves accepts a client Finished, and only successful verification releases the client application secret.                                     | Deliver exactly one reassembled Handshake-level Finished, and close the connection when a read fails. |
@@ -20,10 +20,9 @@ complete QUIC CRYPTO messages, including a HelloRetryRequest when the client omi
 TLS uses the suite hash for the transcript, HKDF and Finished. The caller protects packets
 (RFC 9001 §3), so it should enable only the suites it can use. The handshake needs no packet cipher.
 
-`TLS_CHACHA20_POLY1305_SHA256` (0x1303) can reuse the [SHA-256 schedule](../packages/core/src/handshake/schedule.ts)
-of AES-128-GCM (RFC 8446 Appendix B.4). Local tests with an aioquic client exercised that schedule
-on Node 22.23.2 and workerd 2026-12-23 with all three signing algorithms, with and without a retry.
-Negotiating 0x1303 remains untested until the suite is enabled.
+`TLS_CHACHA20_POLY1305_SHA256` (0x1303) uses the same [SHA-256 schedule](../packages/core/src/handshake/schedule.ts)
+as AES-128-GCM (RFC 8446 Appendix B.4). A local aioquic client verified all three suites on Node
+22.23.2 and workerd 2026-12-23 with all three signing algorithms, with and without a retry.
 
 ## QUIC integration
 

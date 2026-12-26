@@ -107,6 +107,7 @@ export interface SuiteSchedule {
 const schedules = {
   [CipherSuite.Aes128GcmSha256]: sha256Schedule,
   [CipherSuite.Aes256GcmSha384]: sha384Schedule,
+  [CipherSuite.ChaCha20Poly1305Sha256]: sha256Schedule,
 } satisfies Record<CipherSuite, KeySchedule>;
 
 export const suiteFor = (code: CipherSuite): SuiteSchedule => ({ code, schedule: schedules[code] });

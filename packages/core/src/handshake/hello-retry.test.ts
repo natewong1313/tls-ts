@@ -440,17 +440,20 @@ it("rejects the same extensions in another order (RFC 8446 §4.1.2)", () => {
 });
 
 it("keeps the suite the first ClientHello selected (RFC 8446 §4.1.2)", () => {
-  const preferences = {
-    ...identity,
-    cipherSuites: [CipherSuite.Aes256GcmSha384],
-  } satisfies ServerPreferences;
-  const suites = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384];
-  const first = retryOpeningFor(hello({ suites }), preferences);
-  expect(first.suite).toEqual(suiteFor(CipherSuite.Aes256GcmSha384));
-  const second = hello({ shares: sharesOf(X25519), suites });
-  const ready = Result.getOrThrow(parseSecondHello(first, second, preferences));
-  expect(ready.suite).toEqual(suiteFor(CipherSuite.Aes256GcmSha384));
-  expect(ready.share).toEqual({ group: x25519, key: shareKey(X25519) });
+  const suites = [
+    CipherSuite.Aes128GcmSha256,
+    CipherSuite.Aes256GcmSha384,
+    CipherSuite.ChaCha20Poly1305Sha256,
+  ];
+  for (const selected of [CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256]) {
+    const preferences = { ...identity, cipherSuites: [selected] } satisfies ServerPreferences;
+    const first = retryOpeningFor(hello({ suites }), preferences);
+    expect(first.suite).toEqual(suiteFor(selected));
+    const second = hello({ shares: sharesOf(X25519), suites });
+    const ready = Result.getOrThrow(parseSecondHello(first, second, preferences));
+    expect(ready.suite).toEqual(suiteFor(selected));
+    expect(ready.share).toEqual({ group: x25519, key: shareKey(X25519) });
+  }
 });
 
 it("rejects switching between configured names after a retry", () => {

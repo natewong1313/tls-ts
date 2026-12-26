@@ -160,6 +160,20 @@ it("keeps the configured suite order through retry and enforces the Finished len
   ).rejects.toMatchObject({ description: 50 });
 });
 
+it("negotiates ChaCha20-Poly1305 from a mixed offer and reports SHA-256 secrets", async () => {
+  const input = await options(cases[0]);
+  const cipherSuites = [CipherSuite.ChaCha20Poly1305Sha256, CipherSuite.Aes128GcmSha256];
+  const identity = makeServerIdentity({ ...input, cipherSuites });
+  cipherSuites.reverse();
+  const connection = createServerConnection(await identity, Uint8Array.of(9));
+  await connection.read(encode(standard(), new Uint8Array(), [0x1301, 0x1303]));
+  const [flight] = connection.output();
+  if (!("handshake" in flight)) throw new Error("Expected a server flight.");
+  expect(flight.cipherSuite).toBe(0x1303);
+  expect(flight.handshakeSecrets.value().server).toHaveLength(32);
+  expect(flight.serverApplicationSecret.value()).toHaveLength(32);
+});
+
 it("defaults to AES-128 and rejects an empty suite list", async () => {
   const input = await options(cases[0]);
   await expect(makeServerIdentity({ ...input, cipherSuites: [] })).rejects.toBeInstanceOf(
@@ -169,4 +183,8 @@ it("defaults to AES-128 and rejects an empty suite list", async () => {
   await expect(
     connection.read(encode(standard(), new Uint8Array(), [0x1302])),
   ).rejects.toMatchObject({ description: 40 });
+  const chacha = createServerConnection(await makeServerIdentity(input), Uint8Array.of(9));
+  await expect(chacha.read(encode(standard(), new Uint8Array(), [0x1303]))).rejects.toMatchObject({
+    description: 40,
+  });
 });
