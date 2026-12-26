@@ -2,8 +2,9 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Option, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
-import { parseOpening, parseSecondHello, type RetryOpening } from "./hello";
+import { parseSecondHello } from "./hello-retry";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { parseOpening, type RetryFields } from "./negotiation";
 import {
   clientHello,
   type ClientHelloFields,
@@ -86,7 +87,7 @@ const base = {
 const hello = (fields: Partial<ClientHelloFields>) => clientHello({ ...base, ...fields });
 
 /** The opening of a first ClientHello that shares no key the server can use. */
-const retryOpening = (first: Uint8Array): RetryOpening => {
+const retryOpening = (first: Uint8Array): RetryFields => {
   const opening = Result.getOrThrow(parseOpening(first, identity));
   if (opening._tag !== "Retry") throw new Error("The first ClientHello must need a retry.");
   return opening;

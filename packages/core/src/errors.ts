@@ -24,7 +24,7 @@ export type Alert = (typeof Alert)[keyof typeof Alert];
  */
 export class TlsAlert extends Schema.TaggedError<TlsAlert>()("TlsAlert", {
   /** The alert description (RFC 8446 §6). */
-  description: Schema.Int,
+  description: Schema.Literals(Object.values(Alert)),
   message: Schema.String,
 }) {}
 
@@ -43,7 +43,7 @@ export class QuicProtocolViolation extends Schema.TaggedError<QuicProtocolViolat
 /**
  * The server's own certificates, key or protocols cannot be served.
  *
- * Invalid credentials are startup failures. Invalid ALPN configuration is a caller defect.
+ * `makeServerIdentity` reports it at startup, before any connection.
  */
 export class InvalidServerIdentity extends Schema.TaggedError<InvalidServerIdentity>()(
   "InvalidServerIdentity",
@@ -52,14 +52,21 @@ export class InvalidServerIdentity extends Schema.TaggedError<InvalidServerIdent
   },
 ) {}
 
+/** Every way reading a handshake message can fail. */
+export type HandshakeError = QuicProtocolViolation | TlsAlert;
+
 export const alert = (description: Alert, message: string) =>
   new TlsAlert({ description, message });
 
+/** Fails with an alert, where `Result.gen` or `Result.flatMap` reads a message. */
+export const refuse = (description: Alert, message: string) =>
+  Result.fail(alert(description, message));
+
 /** Fails because a message does not parse (RFC 8446 §6.2). */
-export const malformed = (message: string) => Result.fail(alert(Alert.DecodeError, message));
+export const malformed = (message: string) => refuse(Alert.DecodeError, message);
 
 /** Fails because a message parses but breaks a rule (RFC 8446 §6.2). */
-export const illegal = (message: string) => Result.fail(alert(Alert.IllegalParameter, message));
+export const illegal = (message: string) => refuse(Alert.IllegalParameter, message);
 
 /**
  * Turns a failure of the server's own cryptography into `internal_error`.

@@ -2,8 +2,9 @@ import { it } from "@effect/vitest";
 import { Cause, Effect, Layer, Logger, Redacted, Result } from "effect";
 import { CryptoError, KeyAgreement, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
-import { accept, tlsLayer, makeServerIdentity } from "./index";
+import { ConnectionEvent, makeServerIdentity, tlsLayer } from "./index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
+import { openConnection } from "./testing/connection";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "./testing/credentials";
 import { encode, fields, frame, h2, h3, list } from "./testing/client-hello";
 
@@ -35,7 +36,7 @@ for (const group of [29, 23]) {
   it.effect(`completes group ${group} once under concurrent delivery`, () =>
     Effect.gen(function* () {
       const { identity, opening, pair, signing } = yield* setup(group);
-      const flight = yield* accept(identity, opening);
+      const { connection, flight } = yield* openConnection(identity, opening);
       expect(flight.protocol).toEqual(h3);
       expect(flight.peerTransportParameters).toEqual(Uint8Array.of(7));
       expect(flight.initial[0]).toBe(2);
@@ -74,19 +75,24 @@ for (const group of [29, 23]) {
       const application = yield* keys.application(digest);
       expect(Redacted.value(flight.serverApplicationSecret)).toEqual(application.server);
       const tag = yield* serverFinished(Redacted.value(flight.handshakeSecrets).client, digest);
-      const finish = flight.finish(frame(20, [...tag]));
+      const finish = connection.read(frame(20, [...tag]));
       const attempts = yield* Effect.all([Effect.result(finish), Effect.result(finish)], {
         concurrency: 2,
       });
-      expect(attempts.filter(Result.isSuccess).map((r) => Redacted.value(r.success))).toEqual([
-        application.client,
-      ]);
+      expect(attempts.filter(Result.isSuccess)).toHaveLength(1);
+      const events = yield* connection.output;
+      expect(events.filter(ConnectionEvent.$is("Complete"))).toHaveLength(events.length);
+      expect(
+        events
+          .filter(ConnectionEvent.$is("Complete"))
+          .map((event) => Redacted.value(event.clientApplicationSecret)),
+      ).toEqual([application.client]);
       expect(attempts.filter(Result.isFailure)).toMatchObject([{ failure: { description: 10 } }]);
     }).pipe(Effect.provide(tlsLayer)),
   );
 }
 
-it.effect("rejects invalid key shares and consumes failed Finished attempts", () =>
+it.effect("rejects invalid key shares", () =>
   Effect.gen(function* () {
     const { identity, opening } = yield* setup(29);
     for (const [group, key] of [
@@ -94,18 +100,8 @@ it.effect("rejects invalid key shares and consumes failed Finished attempts", ()
       [23, Uint8Array.of(4, ...new Uint8Array(64))],
     ] satisfies [number, Uint8Array][]) {
       const clientHello = encode(fields(group, key, h3, h3));
-      const failure = yield* Effect.flip(accept(identity, { ...opening, clientHello }));
+      const failure = yield* Effect.flip(openConnection(identity, { ...opening, clientHello }));
       expect(failure).toMatchObject({ description: 47 });
-    }
-    for (const [type, length, description] of [
-      [20, 31, 50],
-      [20, 32, 51],
-      [24, 32, 10],
-    ]) {
-      const flight = yield* accept(identity, opening);
-      const finish = flight.finish(frame(type, [...new Uint8Array(length)]));
-      expect((yield* Effect.flip(finish)).description).toBe(description);
-      expect((yield* Effect.flip(finish)).description).toBe(10);
     }
   }).pipe(Effect.provide(tlsLayer)),
 );
@@ -145,7 +141,7 @@ for (const { name, credentials } of [
         privateKey: signing.privateKey,
         certificateChain: signing.certificateChain,
       });
-      const flight = yield* accept(identity, opening);
+      const { flight } = yield* openConnection(identity, opening);
       const messages = flight.handshake;
       const next = (offset: number) =>
         offset +
@@ -174,13 +170,13 @@ for (const { name, credentials } of [
 it.effect("fills EncryptedExtensions to its limit, and treats a longer one as a defect", () =>
   Effect.gen(function* () {
     const { identity, opening } = yield* setup(29);
-    const flight = yield* accept(identity, {
+    const { flight } = yield* openConnection(identity, {
       ...opening,
       transportParameters: new Uint8Array(65522),
     });
     expect(flight.handshake.slice(4, 6)).toEqual(Uint8Array.of(255, 255));
     const cause = yield* Effect.sandbox(
-      accept(identity, { ...opening, transportParameters: new Uint8Array(65523) }),
+      openConnection(identity, { ...opening, transportParameters: new Uint8Array(65523) }),
     ).pipe(Effect.flip);
     expect(Cause.squash(cause)).toBeInstanceOf(RangeError);
   }).pipe(Effect.provide(tlsLayer)),
@@ -202,7 +198,7 @@ it.effect("logs why its own cryptography failed, and tells the client only that 
       ),
     );
     const logger = Logger.layer([Logger.make(({ message }) => void logged.push(message))]);
-    const failure = yield* accept(identity, opening).pipe(
+    const failure = yield* openConnection(identity, opening).pipe(
       Effect.flip,
       Effect.provide(Layer.merge(failing, logger)),
     );

@@ -8,3 +8,6 @@ export const tlsLayer = Layer.mergeAll(
   Mac.layerWebCrypto,
   Signature.layerWebCrypto,
 ).pipe(Layer.provideMerge(SecureRandom.layerWebCrypto));
+
+/** The services `tlsLayer` provides, which reading a message needs. */
+export type TlsCrypto = Layer.Success<typeof tlsLayer>;

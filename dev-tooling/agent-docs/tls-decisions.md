@@ -12,6 +12,14 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## How many ways there are to run a handshake (2026-12-25)
+
+**Decision:** One. `createServerConnection` is the only handshake API, and `accept` is removed.
+**Why:** `accept` could not answer a ClientHello that needs a HelloRetryRequest, and keeping it meant a
+second check that a client sends one Finished. rustls also has one QUIC driver, `read_hs`
+(`rustls/src/quic.rs:292`).
+**Rejected:** keeping `accept` for a caller that holds one ClientHello and drives the handshake itself.
+
 ## How callers choose an SDK (2026-12-25)
 
 **Decision:** Publish one package. Import the native TypeScript API from `@natewong1313/tls-ts`

@@ -3,13 +3,14 @@ import { Deferred, Effect, Fiber, Layer, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
-  type AcceptError,
   type ConnectionEvent,
   createServerConnection,
+  type HandshakeError,
   makeServerIdentity,
   type ServerConnection,
   type ServerFlightEvent,
   type ServerIdentity,
+  type TlsCrypto,
   tlsLayer,
 } from "./index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
@@ -33,6 +34,8 @@ const X25519 = 29;
 const P256 = 23;
 /** A group the server does not support. */
 const P384 = 24;
+/** A handshake type no state accepts. */
+const KEY_UPDATE = 24;
 const FINISHED_LENGTH = 36;
 /** The client's encoded transport parameters, carried in its ClientHello. */
 const CLIENT_PARAMETERS = Uint8Array.of(7);
@@ -211,11 +214,8 @@ interface Client {
   readonly key: Uint8Array;
 }
 
-/** The cryptography `tlsLayer` provides, which a read needs. */
-type Crypto = Layer.Success<typeof tlsLayer>;
-
 /** What driving a connection to the state a case tests can fail with. */
-type SetupError = AcceptError | CryptoError.CryptoError;
+type SetupError = HandshakeError | CryptoError.CryptoError;
 
 /** A client with an X25519 key share. */
 const client = Effect.fnUntraced(function* () {
@@ -416,7 +416,7 @@ const exchange = (connection: ServerConnection, message: Uint8Array) =>
   connection.read(message).pipe(Effect.andThen(connection.output));
 
 /** A handshake message whose type no state accepts. */
-const unexpected = () => Uint8Array.of(24, 0, 0, 0);
+const unexpected = () => Uint8Array.of(KEY_UPDATE, 0, 0, 0);
 
 /** A ClientHello with a usable X25519 share. */
 const shared = (client: Client) => hello([X25519], [[X25519, client.key]]);
@@ -469,7 +469,7 @@ interface Case {
   /** The message the case reads. */
   readonly name: string;
   /** Drives a fresh connection to the state the case tests. */
-  readonly reach: (client: Client) => Effect.Effect<ServerConnection, SetupError, Crypto>;
+  readonly reach: (client: Client) => Effect.Effect<ServerConnection, SetupError, TlsCrypto>;
   /** The complete handshake message the case reads. */
   readonly message: (client: Client) => Uint8Array;
   /** The event tags the read produces, or the alert it fails with. */
@@ -578,3 +578,33 @@ for (const testCase of CASES) {
     }).pipe(Effect.provide(tlsLayer)),
   );
 }
+
+for (const type of [20, KEY_UPDATE]) {
+  for (const declared of [31, 32, 33]) {
+    for (const actual of [31, 32, 33]) {
+      it.effect(`checks a type ${type} message of ${actual} bytes that declares ${declared}`, () =>
+        Effect.gen(function* () {
+          const connection = yield* answered(yield* client());
+          const message = Uint8Array.of(type, 0, 0, declared, ...new Uint8Array(actual).fill(7));
+          const whole = declared === 32 && actual === 32;
+          const description = type === KEY_UPDATE ? 10 : whole ? 51 : 50;
+          const failure = yield* Effect.flip(connection.read(message));
+          expect(failure).toMatchObject({ _tag: "TlsAlert", description });
+          expect(yield* Effect.flip(connection.read(message))).toMatchObject({ description: 10 });
+        }).pipe(Effect.provide(tlsLayer)),
+      );
+    }
+  }
+}
+
+it.effect("ends a completed connection when another message arrives", () =>
+  Effect.gen(function* () {
+    const connection = yield* completed(yield* client());
+    const first = yield* Effect.flip(connection.read(unexpected()));
+    const second = yield* Effect.flip(connection.read(unexpected()));
+    expect([first.message, second.message]).toEqual([
+      "The handshake is already complete.",
+      "The handshake has already failed.",
+    ]);
+  }).pipe(Effect.provide(tlsLayer)),
+);

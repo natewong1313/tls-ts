@@ -1,11 +1,11 @@
 // traits-ignore-file flat-tag-over-variant-guards: Native events and errors carry no `_tag`. Callers tell events apart by their fields and errors by `instanceof`.
-import { Data, Effect, ManagedRuntime, Option, Redacted, Schema } from "effect";
+import { Effect, ManagedRuntime, Option, Redacted } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
-  type ConnectionEvent as EffectConnectionEvent,
+  ConnectionEvent as EffectConnectionEvent,
   createServerConnection as createEffectConnection,
-  InvalidServerIdentity as EffectInvalidServerIdentity,
   type ServerIdentity as EffectServerIdentity,
+  type InvalidServerIdentity as EffectInvalidServerIdentity,
   makeServerIdentity as makeEffectIdentity,
   type ServerKeyAlgorithm,
   tlsLayer,
@@ -212,20 +212,8 @@ const serverKeyAlgorithm = (cryptoKey: CryptoKey): Option.Option<ServerKeyAlgori
   }
 };
 
-/**
- * Core's `InvalidServerIdentity` as the native one.
- *
- * Core reports invalid credentials as a failure and invalid ALPN configuration as a defect, so both
- * channels need this mapping.
- */
-const nativeIdentityError = (error: EffectInvalidServerIdentity) =>
-  new InvalidServerIdentity(error.message);
-
-/** Maps core's invalid identity, and keeps every other defect a defect. */
-const identityDefect = (defect: unknown) =>
-  Schema.is(EffectInvalidServerIdentity)(defect)
-    ? Effect.fail(nativeIdentityError(defect))
-    : Effect.die(defect);
+const nativeIdentityError = ({ message }: EffectInvalidServerIdentity) =>
+  new InvalidServerIdentity(message);
 
 /** Copies a chain before the first await, keeping its leaf required. */
 const copyChain = (
@@ -262,7 +250,6 @@ export const makeServerIdentity = async ({
           Effect.fail(invalid("the key must be a private key with the sign usage.")),
         InvalidServerIdentity: (error) => Effect.fail(nativeIdentityError(error)),
       }),
-      Effect.catchDefect(identityDefect),
     ),
   );
   const native: ServerIdentity = { [identityBrand]: true };
@@ -277,12 +264,9 @@ const coreIdentity = (identity: ServerIdentity) => {
   return core;
 };
 
-/** Matches core's events, whose matcher the effect SDK does not export. */
-const EffectEvent = Data.taggedEnum<EffectConnectionEvent>();
-
 /** Maps one core event, turning each redacted secret into a `Secret`. */
 const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
-  EffectEvent.$match(event, {
+  EffectConnectionEvent.$match(event, {
     Initial: ({ initial, peerTransportParameters }): InitialEvent => ({
       initial,
       peerTransportParameters,

@@ -1,16 +1,10 @@
-import { Effect, Redacted } from "effect";
-import { KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
+import { Effect, Redacted, Result } from "effect";
+import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
+import { Hex } from "effect/encoding";
 import { snapshot } from "./bytes";
-import {
-  Alert,
-  alert,
-  cryptographyFailed,
-  type QuicProtocolViolation,
-  type TlsAlert,
-} from "./errors";
-import { FinishedGate } from "./gate";
-import { type ClientShare, parseHello, type ReadyFields } from "./hello";
+import { Alert, alert } from "./errors";
 import type { NamedGroup } from "./named-group";
+import type { ClientShare, ReadyFields } from "./negotiation";
 import {
   clientVerifier,
   handshakeKeys,
@@ -18,7 +12,7 @@ import {
   serverFinished,
   type TrafficSecrets,
 } from "./schedule";
-import type { ServerIdentity } from "./server-identity";
+import type { SigningIdentity } from "./server-identity";
 import {
   ExtensionType,
   extension,
@@ -32,27 +26,6 @@ import {
   u16,
   vector,
 } from "./wire";
-
-/** Every way `accept` can fail. */
-export type AcceptError = QuicProtocolViolation | TlsAlert;
-
-/** What one connection brings to its handshake. */
-export interface ClientOpening {
-  /** The complete ClientHello message, with its 4-byte header. */
-  readonly clientHello: Uint8Array;
-  /** The server's encoded transport parameters for this connection, at most about 64 KiB. */
-  readonly transportParameters: Uint8Array;
-}
-
-/**
- * Verifies the client's Finished message, and returns the client's 1-RTT secret.
- *
- * Only success completes the handshake. The first attempt is the only one, even if it fails or is
- * interrupted; later ones fail with `unexpected_message`.
- */
-export type Finish = (
-  clientFinished: Uint8Array,
-) => Effect.Effect<Redacted.Redacted<Uint8Array>, TlsAlert, Mac.Mac>;
 
 /**
  * The server's reply to a ClientHello.
@@ -75,11 +48,17 @@ export interface ServerFlight {
   readonly handshakeSecrets: Redacted.Redacted<TrafficSecrets>;
   /** Protects 1-RTT packets the server sends. */
   readonly serverApplicationSecret: Redacted.Redacted<Uint8Array>;
-  readonly finish: Finish;
 }
 
-/** What a server flight carries, apart from the step that finishes the handshake. */
-export type ServerFlightFields = Omit<ServerFlight, "finish">;
+/** What the server keeps until the client's Finished arrives. */
+export interface PendingFinished {
+  /** Checks the client's verify_data against the transcript the flight ends. */
+  readonly verify: (
+    verifyData: Uint8Array,
+  ) => Effect.Effect<boolean, CryptoError.CryptoError, Mac.Mac>;
+  /** Protects 1-RTT packets the client sends, and is released only once `verify` succeeds. */
+  readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
+}
 
 const encryptedExtensions = (protocol: Uint8Array, transportParameters: Uint8Array) =>
   message(
@@ -104,8 +83,13 @@ const agreeOnSecret = Effect.fnUntraced(function* ({ group, key }: ClientShare) 
   return { publicKey, shared };
 });
 
-const serverHello = Effect.fnUntraced(function* (group: NamedGroup, publicKey: Uint8Array) {
-  const random = yield* SecureRandom.SecureRandom.use((source) => source.randomBytes(32));
+/** SHA-256 of "HelloRetryRequest", which marks a ServerHello as a retry (RFC 8446 §4.1.3). */
+const HELLO_RETRY_REQUEST_RANDOM = Result.getOrThrow(
+  Hex.decode("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"),
+);
+
+/** Writes the layout ServerHello and HelloRetryRequest share (RFC 8446 §4.1.3). */
+const encodeServerHello = (random: Uint8Array, ...keyShare: readonly Uint8Array[]) => {
   const emptySessionId = vector(1);
   return message(
     HandshakeType.ServerHello,
@@ -117,46 +101,10 @@ const serverHello = Effect.fnUntraced(function* (group: NamedGroup, publicKey: U
     vector(
       2,
       extension(ExtensionType.SupportedVersions, u16(TLS_1_3)),
-      extension(ExtensionType.KeyShare, u16(group.id), vector(2, publicKey)),
+      extension(ExtensionType.KeyShare, ...keyShare),
     ),
   );
-});
-
-/** SHA-256 of "HelloRetryRequest", which marks a ServerHello as a retry (RFC 8446 §4.1.3). */
-const HELLO_RETRY_REQUEST_RANDOM = Uint8Array.of(
-  0xcf,
-  0x21,
-  0xad,
-  0x74,
-  0xe5,
-  0x9a,
-  0x61,
-  0x11,
-  0xbe,
-  0x1d,
-  0x8c,
-  0x02,
-  0x1e,
-  0x65,
-  0xb8,
-  0x91,
-  0xc2,
-  0xa2,
-  0x11,
-  0x16,
-  0x7a,
-  0xbb,
-  0x8c,
-  0x5e,
-  0x07,
-  0x9e,
-  0x09,
-  0xe2,
-  0xc8,
-  0xa8,
-  0x33,
-  0x9c,
-);
+};
 
 /**
  * Asks for a second ClientHello with a key share in one group (RFC 8446 §4.1.4).
@@ -166,23 +114,17 @@ const HELLO_RETRY_REQUEST_RANDOM = Uint8Array.of(
  * Retry, so this echoes an empty session ID and sends no cookie.
  */
 export const helloRetryRequest = (group: NamedGroup) =>
-  message(
-    HandshakeType.ServerHello,
-    u16(LEGACY_VERSION),
-    HELLO_RETRY_REQUEST_RANDOM,
-    vector(1),
-    u16(TLS_AES_128_GCM_SHA256),
-    Uint8Array.of(NULL_COMPRESSION),
-    vector(
-      2,
-      extension(ExtensionType.SupportedVersions, u16(TLS_1_3)),
-      extension(ExtensionType.KeyShare, u16(group.id)),
-    ),
+  encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, u16(group.id));
+
+const serverHello = (group: NamedGroup, publicKey: Uint8Array) =>
+  Effect.map(
+    SecureRandom.SecureRandom.use((source) => source.randomBytes(32)),
+    (random) => encodeServerHello(random, u16(group.id), vector(2, publicKey)),
   );
 
 /** Signs and authenticates everything sent so far, and returns the whole Handshake flight. */
 const authenticate = Effect.fnUntraced(function* (
-  identity: ServerIdentity,
+  identity: SigningIdentity,
   serverSecret: Uint8Array,
   hellos: Uint8Array,
   extensions: Uint8Array,
@@ -194,33 +136,14 @@ const authenticate = Effect.fnUntraced(function* (
   return join(signed, message(HandshakeType.Finished, verifyData));
 });
 
-const makeFinish = Effect.fnUntraced(function* (
-  handshakeSecret: Uint8Array,
-  transcriptHash: Uint8Array,
-  applicationSecret: Uint8Array,
-) {
-  const verify = yield* clientVerifier(handshakeSecret, transcriptHash);
-  const gate = new FinishedGate();
-  return Effect.fn("Tls.finish")(
-    function* (clientFinished: Uint8Array) {
-      const verifyData = yield* Effect.fromResult(gate.claim(clientFinished));
-      if (!(yield* verify(verifyData))) {
-        return yield* alert(Alert.DecryptError, "Client Finished verification failed.");
-      }
-      return Redacted.make(applicationSecret);
-    },
-    Effect.catchTag("CryptoError", cryptographyFailed("Could not verify Finished.")),
-  );
-});
-
 /**
- * Builds the server's flight for a ClientHello that needs no retry.
+ * Builds the server's flight for a ClientHello that needs no retry, and the check of its answer.
  *
  * @param transcript - The handshake messages before the ServerHello: the ClientHello, or the
  * messages that replace it after a HelloRetryRequest (RFC 8446 §4.4.1).
  */
 export const buildFlight = Effect.fnUntraced(function* (
-  identity: ServerIdentity,
+  identity: SigningIdentity,
   transportParameters: Uint8Array,
   offer: ReadyFields,
   transcript: Uint8Array,
@@ -235,29 +158,17 @@ export const buildFlight = Effect.fnUntraced(function* (
   const transcriptHash = yield* hash(hellos, handshake);
   const application = yield* keys.application(transcriptHash);
 
-  return {
+  const flight: ServerFlight = {
     initial,
     handshake,
     protocol: snapshot(offer.protocol),
     peerTransportParameters: snapshot(offer.transportParameters),
     handshakeSecrets: Redacted.make(keys.handshake),
     serverApplicationSecret: Redacted.make(application.server),
-    finish: yield* makeFinish(keys.handshake.client, transcriptHash, application.client),
-  } satisfies ServerFlight;
+  };
+  const pending: PendingFinished = {
+    verify: yield* clientVerifier(keys.handshake.client, transcriptHash),
+    clientApplicationSecret: Redacted.make(application.client),
+  };
+  return { flight, pending };
 });
-
-/**
- * Answers one ClientHello with the server's whole flight.
- *
- * Close the connection on any failure. Transport parameters too long for their extension are a
- * defect.
- */
-export const accept = Effect.fn("Tls.accept")(
-  function* (identity: ServerIdentity, opening: ClientOpening) {
-    const clientHello = snapshot(opening.clientHello);
-    const transportParameters = snapshot(opening.transportParameters);
-    const offer = yield* Effect.fromResult(parseHello(clientHello, identity));
-    return yield* buildFlight(identity, transportParameters, offer, clientHello);
-  },
-  Effect.catchTag("CryptoError", cryptographyFailed("TLS cryptography failed.")),
-);

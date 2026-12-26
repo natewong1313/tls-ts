@@ -1,7 +1,9 @@
 import { Effect } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
+import { snapshot } from "./bytes";
 import { validateCredentials } from "./credentials";
 import { InvalidServerIdentity } from "./errors";
+import type { ServerPreferences } from "./negotiation";
 import { SIGNATURE_SCHEMES, type ServerKeyAlgorithm } from "./signature-scheme";
 import { HandshakeType, join, message, u16, vector } from "./wire";
 
@@ -18,15 +20,8 @@ export interface ServerIdentityOptions {
   readonly protocols: readonly Uint8Array[];
 }
 
-/**
- * A checked server configuration, shared by every connection.
- *
- * Build it with `makeServerIdentity`.
- */
-export interface ServerIdentity {
-  readonly protocols: readonly Uint8Array[];
-  /** The one signature scheme the private key can sign with. */
-  readonly signatureScheme: number;
+/** What a handshake uses of a checked server configuration. */
+export interface SigningIdentity extends ServerPreferences {
   /** The encoded Certificate message. */
   readonly certificate: Uint8Array;
   /** Signs a transcript hash, and returns the encoded CertificateVerify message. */
@@ -34,6 +29,21 @@ export interface ServerIdentity {
     transcriptHash: Uint8Array,
   ) => Effect.Effect<Uint8Array, CryptoError.CryptoError, Signature.Signature>;
 }
+
+const SigningIdentityId: unique symbol = Symbol("tls-ts/SigningIdentity");
+
+/**
+ * A checked server configuration, shared by every connection.
+ *
+ * Build it with `makeServerIdentity`. Its contents are private to this package, so a caller cannot
+ * change the bytes a later handshake sends.
+ */
+export interface ServerIdentity {
+  readonly [SigningIdentityId]: SigningIdentity;
+}
+
+/** Opens an identity for the handshake; `index.ts` does not export it. */
+export const signingIdentity = (identity: ServerIdentity) => identity[SigningIdentityId];
 
 const MIN_RSA_BITS = 2048;
 
@@ -64,7 +74,7 @@ const signedContent = (transcriptHash: Uint8Array) =>
 /**
  * Checks and encodes a server's configuration. Call it once, before serving.
  *
- * Invalid credentials fail with `InvalidServerIdentity`. Invalid ALPN configuration is a defect.
+ * Credentials or ALPN names it cannot serve fail with `InvalidServerIdentity`.
  */
 export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* ({
   certificateChain,
@@ -75,7 +85,7 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
     return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
   }
   if (protocols.length === 0 || protocols.some(({ length }) => length < 1 || length > 255)) {
-    return yield* Effect.die(invalid("it needs at least one protocol, each 1 to 255 bytes."));
+    return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
   }
   if (!certificateChain.length || certificateChain.some(({ length }) => length === 0)) {
     return yield* invalid("the chain must contain nonempty certificates.");
@@ -83,19 +93,14 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
   if (certificateChain.reduce((size, cert) => size + 5 + cert.length, 4) > 0xffffff) {
     return yield* invalid("the Certificate message exceeds the 24-bit handshake length.");
   }
-  const chain = certificateChain.map((cert) => Uint8Array.from(cert));
-  const names = protocols.map((protocol) => Uint8Array.from(protocol));
+  const chain = certificateChain.map(snapshot);
+  const names = protocols.map(snapshot);
   yield* validateCredentials({ certificateChain: chain, privateKey });
-  const certificate = encodeCertificate(chain);
   const scheme = SIGNATURE_SCHEMES[privateKey.algorithm._tag];
-  const identity: ServerIdentity = {
-    get protocols() {
-      return names.map((name) => name.slice());
-    },
+  const signing: SigningIdentity = {
+    protocols: names,
     signatureScheme: scheme.id,
-    get certificate() {
-      return certificate.slice();
-    },
+    certificate: encodeCertificate(chain),
     certificateVerify: (transcriptHash) =>
       Signature.Signature.use((signatures) =>
         signatures.sign(privateKey, signedContent(transcriptHash)),
@@ -109,5 +114,6 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
         ),
       ),
   };
+  const identity: ServerIdentity = { [SigningIdentityId]: signing };
   return Object.freeze(identity);
 });

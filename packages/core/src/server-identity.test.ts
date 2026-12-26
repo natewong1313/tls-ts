@@ -1,8 +1,9 @@
 import { it } from "@effect/vitest";
-import { Cause, Effect } from "effect";
+import { Effect } from "effect";
 import { Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import { InvalidServerIdentity, makeServerIdentity, tlsLayer } from "./index";
+import { signingIdentity } from "./server-identity";
 import { h3 } from "./testing/client-hello";
 import { ed25519Credentials } from "./testing/credentials";
 
@@ -16,15 +17,12 @@ const options = Effect.map(
     }) satisfies Parameters<typeof makeServerIdentity>[0],
 );
 
-it.effect("treats invalid ALPN configuration as a defect", () =>
+it.effect("reports invalid ALPN names as a failure", () =>
   Effect.gen(function* () {
     const identity = yield* options;
     for (const protocols of [[], [new Uint8Array()], [new Uint8Array(256)]]) {
-      const cause = yield* makeServerIdentity({ ...identity, protocols }).pipe(
-        Effect.sandbox,
-        Effect.flip,
-      );
-      expect(Cause.squash(cause)).toBeInstanceOf(InvalidServerIdentity);
+      const failure = yield* Effect.flip(makeServerIdentity({ ...identity, protocols }));
+      expect(failure).toBeInstanceOf(InvalidServerIdentity);
     }
   }).pipe(Effect.provide(tlsLayer)),
 );
@@ -55,17 +53,17 @@ it.effect("keeps validated certificate and ALPN bytes isolated from callers", ()
     const protocol = h3.slice();
     const [leaf, ...issuers] = base.certificateChain;
     const certificate = Uint8Array.from(leaf);
-    const identity = yield* makeServerIdentity({
-      ...base,
-      protocols: [protocol],
-      certificateChain: [certificate, ...issuers],
-    });
-    const encoded = identity.certificate.slice();
+    const signing = signingIdentity(
+      yield* makeServerIdentity({
+        ...base,
+        protocols: [protocol],
+        certificateChain: [certificate, ...issuers],
+      }),
+    );
+    const encoded = signing.certificate.slice();
     protocol.fill(0);
     certificate.fill(0);
-    identity.protocols[0].fill(0);
-    identity.certificate.fill(0);
-    expect(identity.protocols).toEqual([h3]);
-    expect(identity.certificate).toEqual(encoded);
+    expect(signing.protocols).toEqual([h3]);
+    expect(signing.certificate).toEqual(encoded);
   }).pipe(Effect.provide(tlsLayer)),
 );

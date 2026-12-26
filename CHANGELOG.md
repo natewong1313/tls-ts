@@ -5,6 +5,18 @@ checks that the tag matches `package.json` and publishes with provenance. See
 [release.md](docs/release.md) for the npm settings that publish depends on and for what a failed
 publish means.
 
+## Unreleased
+
+- **Breaking, Effect API:** `accept`, `AcceptError`, `ClientOpening` and `ServerFlight` are removed. Use
+  `createServerConnection`: pass each message to `read` and take the events from `output`.
+- **Breaking, Effect API:** `makeServerIdentity` reports invalid ALPN names as a typed
+  `InvalidServerIdentity` failure, not a defect.
+- **Breaking, Effect API:** the contents of a `ServerIdentity` are private.
+- The Effect API exports `HandshakeError`, `TlsCrypto` and the `ConnectionEvent` constructors and
+  matcher, and types `TlsAlert.description` as the alerts this server raises.
+- A message that arrives after the handshake completes ends the connection, so the next one fails with
+  "The handshake has already failed."
+
 ## 0.1.0
 
 The first release. A TLS 1.3 server handshake for QUIC that consumes complete handshake messages,

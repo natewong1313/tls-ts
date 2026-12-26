@@ -1,25 +1,18 @@
-import { Data, Effect, Exit, Redacted, Semaphore } from "effect";
-import type { Digest, KeyAgreement, Mac, SecureRandom, Signature } from "effect/crypto";
-import {
-  type AcceptError,
-  buildFlight,
-  type Finish,
-  helloRetryRequest,
-  type ServerFlightFields,
-} from "./accept";
+import { Data, Effect, Redacted, Result, Semaphore } from "effect";
 import { snapshot } from "./bytes";
-import { Alert, alert, cryptographyFailed } from "./errors";
-import { parseOpening, parseSecondHello, type ReadyFields, type RetryOpening } from "./hello";
+import { Alert, alert, cryptographyFailed, type HandshakeError } from "./errors";
+import {
+  buildFlight,
+  helloRetryRequest,
+  type PendingFinished,
+  type ServerFlight,
+} from "./server-flight";
+import { parseSecondHello } from "./hello-retry";
+import { parseOpening, type ReadyFields, type RetryFields } from "./negotiation";
 import { retryTranscript } from "./retry-transcript";
-import type { ServerIdentity } from "./server-identity";
-
-/** The cryptography one handshake read needs, which the caller provides once. */
-type HandshakeCrypto =
-  | Digest.Digest
-  | KeyAgreement.KeyAgreement
-  | Mac.Mac
-  | SecureRandom.SecureRandom
-  | Signature.Signature;
+import { type ServerIdentity, type SigningIdentity, signingIdentity } from "./server-identity";
+import type { TlsCrypto } from "./tls-layer";
+import { HandshakeType, readMessage } from "./wire";
 
 /** What an `Initial` event carries. */
 interface InitialFields {
@@ -42,11 +35,12 @@ interface CompleteFields {
 /** One handshake step's result: bytes to send, or a secret to keep. */
 export type ConnectionEvent = Data.TaggedEnum<{
   Initial: InitialFields;
-  ServerFlight: ServerFlightFields;
+  ServerFlight: ServerFlight;
   Complete: CompleteFields;
 }>;
 
-const ConnectionEvent = Data.taggedEnum<ConnectionEvent>();
+/** Constructs and matches connection events, as `ConnectionEvent.$match(event, { ... })`. */
+export const ConnectionEvent = Data.taggedEnum<ConnectionEvent>();
 
 /** The HelloRetryRequest, and the transport parameters of the ClientHello it answers. */
 export type InitialEvent = Data.TaggedEnum.Value<ConnectionEvent, "Initial">;
@@ -70,7 +64,7 @@ export interface ServerConnection {
    * it is interrupted, because the caller cannot tell how far it got. A read interrupted while
    * waiting for another one to finish changes nothing.
    */
-  read(completeMessage: Uint8Array): Effect.Effect<void, AcceptError, HandshakeCrypto>;
+  read(completeMessage: Uint8Array): Effect.Effect<void, HandshakeError, TlsCrypto>;
   /**
    * Takes the events produced since the last call.
    *
@@ -83,39 +77,106 @@ export interface ServerConnection {
 interface RetriedFields {
   /** The first ClientHello, whose hash replaces it in the transcript (RFC 8446 §4.4.1). */
   readonly first: Uint8Array;
-  readonly opening: RetryOpening;
+  readonly opening: RetryFields;
   /** The HelloRetryRequest sent in answer to the first ClientHello. */
   readonly retry: Uint8Array;
-}
-
-/** What the state before the client's Finished carries. */
-interface AwaitingFinishedFields {
-  readonly finish: Finish;
 }
 
 /** Where one connection's handshake has reached. */
 type State = Data.TaggedEnum<{
   Start: {};
   Retried: RetriedFields;
-  AwaitingFinished: AwaitingFinishedFields;
+  AwaitingFinished: PendingFinished;
   Complete: {};
   Failed: {};
 }>;
 
 const State = Data.taggedEnum<State>();
 
-/** The state between a HelloRetryRequest and the ClientHello that answers it. */
-type Retried = Data.TaggedEnum.Value<State, "Retried">;
+/** What reading one message does: the state it reaches, and the event it produces. */
+interface Step {
+  readonly next: State;
+  readonly event: ConnectionEvent;
+}
 
-/** Whether no later message can move the handshake. */
-const isTerminal = (current: State) =>
-  State.$match(current, {
-    Start: () => false,
-    Retried: () => false,
-    AwaitingFinished: () => false,
-    Complete: () => true,
-    Failed: () => true,
+/** The server's side of one connection, which no message changes. */
+interface Local {
+  readonly identity: SigningIdentity;
+  readonly transportParameters: Uint8Array;
+}
+
+const answer = Effect.fnUntraced(function* (
+  { identity, transportParameters }: Local,
+  offer: ReadyFields,
+  transcript: Uint8Array,
+) {
+  const { flight, pending } = yield* buildFlight(identity, transportParameters, offer, transcript);
+  return { next: State.AwaitingFinished(pending), event: ConnectionEvent.ServerFlight(flight) };
+});
+
+const requestRetry = (first: Uint8Array, opening: RetryFields): Step => {
+  const retry = helloRetryRequest(opening.group);
+  return {
+    next: State.Retried({ first, opening, retry }),
+    event: ConnectionEvent.Initial({
+      initial: snapshot(retry),
+      peerTransportParameters: snapshot(opening.transportParameters),
+    }),
+  };
+};
+
+const readHello = Effect.fnUntraced(function* (local: Local, clientHello: Uint8Array) {
+  const opening = yield* Effect.fromResult(parseOpening(clientHello, local.identity));
+  return opening._tag === "Retry"
+    ? requestRetry(clientHello, opening)
+    : yield* answer(local, opening, clientHello);
+});
+
+const readRetriedHello = Effect.fnUntraced(function* (
+  local: Local,
+  { first, opening, retry }: RetriedFields,
+  second: Uint8Array,
+) {
+  const offer = yield* Effect.fromResult(parseSecondHello(opening, second, local.identity));
+  return yield* answer(local, offer, yield* retryTranscript(first, retry, second));
+});
+
+/** Bytes in a Finished whose hash is SHA-256 (RFC 8446 §4.4.4). */
+const VERIFY_DATA_LENGTH = 32;
+
+const verifyData = (message: Uint8Array) =>
+  Result.gen(function* () {
+    const body = yield* readMessage(message, HandshakeType.Finished);
+    const bytes = yield* body.readBytes(VERIFY_DATA_LENGTH);
+    yield* body.end();
+    return bytes;
   });
+
+const readFinished = Effect.fnUntraced(function* (
+  { verify, clientApplicationSecret }: PendingFinished,
+  message: Uint8Array,
+) {
+  if (!(yield* verify(yield* Effect.fromResult(verifyData(message))))) {
+    return yield* alert(Alert.DecryptError, "Client Finished verification failed.");
+  }
+  return {
+    next: State.Complete(),
+    event: ConnectionEvent.Complete({ clientApplicationSecret }),
+  };
+});
+
+/** Reads one message in the state the handshake has reached, and changes nothing itself. */
+const step = Effect.fn("Tls.read")(
+  (local: Local, state: State, message: Uint8Array) =>
+    State.$match(state, {
+      Start: () => readHello(local, message),
+      Retried: (retried) => readRetriedHello(local, retried, message),
+      AwaitingFinished: (pending) => readFinished(pending, message),
+      Complete: () => alert(Alert.UnexpectedMessage, "The handshake is already complete."),
+      Failed: () => alert(Alert.UnexpectedMessage, "The handshake has already failed."),
+    }),
+  Effect.catchTag("CryptoError", cryptographyFailed("TLS cryptography failed.")),
+);
 
 /**
  * Starts one server handshake.
@@ -127,67 +188,21 @@ export const createServerConnection = (
   identity: ServerIdentity,
   transportParameters: Uint8Array,
 ): ServerConnection => {
-  const parameters = snapshot(transportParameters);
+  const local: Local = {
+    identity: signingIdentity(identity),
+    transportParameters: snapshot(transportParameters),
+  };
   const serial = Semaphore.makeUnsafe(1);
   let state: State = State.Start();
   let events: readonly ConnectionEvent[] = [];
 
-  const emit = (event: ConnectionEvent) => {
+  const commit = ({ next, event }: Step) => {
+    state = next;
     events = [...events, event];
   };
 
-  const end = () => {
-    if (!isTerminal(state)) state = State.Failed();
-  };
-
-  const endUnlessSuccess = (exit: Exit.Exit<void, AcceptError>) =>
-    Exit.isSuccess(exit) ? Effect.void : Effect.sync(end);
-
-  const answer = Effect.fnUntraced(function* (offer: ReadyFields, transcript: Uint8Array) {
-    const accepted = yield* buildFlight(identity, parameters, offer, transcript).pipe(
-      Effect.catchTag("CryptoError", cryptographyFailed("TLS cryptography failed.")),
-    );
-    const { finish, ...flight } = accepted;
-    state = State.AwaitingFinished({ finish });
-    emit(ConnectionEvent.ServerFlight(flight));
-  });
-
-  const open = Effect.fnUntraced(function* (clientHello: Uint8Array) {
-    const opening = yield* Effect.fromResult(parseOpening(clientHello, identity));
-    if (opening._tag === "Retry") {
-      const retry = helloRetryRequest(opening.group);
-      state = State.Retried({ first: clientHello, opening, retry });
-      emit(
-        ConnectionEvent.Initial({
-          initial: snapshot(retry),
-          peerTransportParameters: snapshot(opening.transportParameters),
-        }),
-      );
-      return;
-    }
-    yield* answer(opening, clientHello);
-  });
-
-  const retried = Effect.fnUntraced(function* (second: Uint8Array, previous: Retried) {
-    const offer = yield* Effect.fromResult(parseSecondHello(previous.opening, second, identity));
-    yield* answer(offer, yield* retryTranscript(previous.first, previous.retry, second));
-  });
-
-  const complete = Effect.fnUntraced(function* (clientFinished: Uint8Array, verify: Finish) {
-    const clientApplicationSecret = yield* verify(clientFinished);
-    state = State.Complete();
-    emit(ConnectionEvent.Complete({ clientApplicationSecret }));
-  });
-
-  const process = Effect.fn("Tls.read")(function* (message: Uint8Array) {
-    const current = state;
-    return yield* State.$match(current, {
-      Start: () => open(message),
-      Retried: (previous) => retried(message, previous),
-      AwaitingFinished: (awaiting) => complete(message, awaiting.finish),
-      Complete: () => alert(Alert.UnexpectedMessage, "The handshake is already complete."),
-      Failed: () => alert(Alert.UnexpectedMessage, "The handshake has already failed."),
-    });
+  const fail = Effect.sync(() => {
+    state = State.Failed();
   });
 
   const drain = () => {
@@ -196,11 +211,14 @@ export const createServerConnection = (
     return drained;
   };
 
+  const advance = (message: Uint8Array) =>
+    Effect.suspend(() => step(local, state, message)).pipe(
+      Effect.map(commit),
+      Effect.onError(() => fail),
+    );
+
   return {
-    read: (completeMessage) =>
-      serial.withPermits(1)(
-        process(snapshot(completeMessage)).pipe(Effect.onExit(endUnlessSuccess)),
-      ),
+    read: (completeMessage) => serial.withPermit(advance(snapshot(completeMessage))),
     output: Effect.sync(drain),
   };
 };
