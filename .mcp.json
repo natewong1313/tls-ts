@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "traits": {
-      "command": "pnpm",
-      "args": ["exec", "traits", "mcp"]
-    }
-  }
-}

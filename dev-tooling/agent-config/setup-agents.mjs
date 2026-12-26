@@ -1,27 +1,14 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import {
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  readlink,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { lstat, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 /**
- * Agent tools read their config from dot-directories at the project root, so the real directories
- * live here and the root entries are symlinks to them. A skill lives once, under `.agents/skills`,
- * and every tool's own skills directory holds a symlink to it.
- *
- * `.claude` is a real directory at the root, and only its `skills` entry is a symlink. Claude Code
- * keeps local settings there, such as MCP server approvals, and guards against symlinked settings
- * paths.
+ * pi reads its config from a dot-directory at the project root, so the real directory lives here and
+ * the root entry is a symlink to it. It reads the skills straight from `.agents/skills`, so nothing
+ * links them.
  *
  * The upstream repositories and RFCs this project reads are fetched into
  * `dev-tooling/reference-repos`, which `.gitignore` keeps out of source control. A repository with a
@@ -30,16 +17,14 @@ import { promisify } from "node:util";
  *
  * `--only <name...>` fetches just those references and links nothing, for CI.
  *
- * `git` restores the symlinks on clone; this script recreates them when a checkout drops them, and
+ * `git` restores the symlink on clone; this script recreates it when a checkout drops it, and
  * repairs one that points somewhere else.
  */
-const LINKED_DIRECTORIES = [".claude/skills", ".codex", ".pi"];
-const SKILL_DIRECTORIES = [".claude/skills", ".codex/skills"];
+const CONFIG_DIRECTORY = ".pi";
 const RFCS = [5280, 7301, 8017, 8032, 8446, 8448, 9001];
 
 const configDirectory = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(configDirectory, "..", "..");
-const skillSourceDirectory = join(projectRoot, ".agents", "skills");
 const referenceDirectory = join(dirname(configDirectory), "reference-repos");
 
 const runFile = promisify(execFile);
@@ -91,8 +76,6 @@ const requireLinkableDirectory = async (path) => {
   if (!stats.isDirectory()) throw new Error(`${path} is not a directory.`);
 };
 
-const linkTarget = async (linkPath) => resolve(dirname(linkPath), await readlink(linkPath));
-
 /**
  * Points `linkPath` at `target`, and returns what it had to do: `created`, `repaired`, or `current`.
  * An entry that is not a symlink is left alone, because replacing it would discard whatever it holds.
@@ -110,64 +93,13 @@ const ensureLink = async (linkPath, target) => {
   return stats === undefined ? "created" : "repaired";
 };
 
-/**
- * Makes `path` a real directory. Earlier versions of this script linked the whole of `.claude` to
- * `formerTarget`, so that link is removed; a link to anywhere else is left alone and reported.
- */
-const ensureRealDirectory = async (path, formerTarget) => {
-  const stats = await readStats(path);
-  if (stats?.isSymbolicLink()) {
-    if ((await linkTarget(path)) !== formerTarget)
-      throw new Error(`${path} is a symlink to somewhere else; remove it and run this again.`);
-    await rm(path);
-  }
-  await mkdir(path, { recursive: true });
-};
-
-const listSkills = async () => {
-  const stats = await readStats(skillSourceDirectory);
-  if (stats === undefined) return [];
-  const entries = await readdir(skillSourceDirectory, { withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-    .map((entry) => entry.name);
-};
-
-const isStaleSkillLink = async (linkPath) => {
-  const stats = await readStats(linkPath);
-  if (stats === undefined || !stats.isSymbolicLink()) return false;
-  const target = await linkTarget(linkPath);
-  if (!target.startsWith(skillSourceDirectory + sep)) return false;
-  return (await readStats(target)) === undefined;
-};
-
-const dropStaleSkillLinks = async (skillsDirectory) => {
-  for (const name of await readdir(skillsDirectory)) {
-    const linkPath = join(skillsDirectory, name);
-    if (await isStaleSkillLink(linkPath)) await rm(linkPath);
-  }
-};
-
-const linkSkills = async (consumer, skills) => {
-  const skillsDirectory = join(configDirectory, consumer);
-  await mkdir(skillsDirectory, { recursive: true });
-  await dropStaleSkillLinks(skillsDirectory);
-  const report = [];
-  for (const name of skills) {
-    const outcome = await ensureLink(join(skillsDirectory, name), join(skillSourceDirectory, name));
-    report.push(`${outcome.padEnd(8)} ${consumer}/${name}`);
-  }
-  return report;
-};
-
-const linkConfigDirectory = async (name) => {
-  const target = join(configDirectory, name);
-  const linkPath = join(projectRoot, name);
+/** Links the `.pi` directory at the project root to the one that holds it here. */
+const linkConfigDirectory = async () => {
+  const target = join(configDirectory, CONFIG_DIRECTORY);
+  const linkPath = join(projectRoot, CONFIG_DIRECTORY);
   await requireLinkableDirectory(target);
-  if (dirname(linkPath) !== projectRoot)
-    await ensureRealDirectory(dirname(linkPath), dirname(target));
   const outcome = await ensureLink(linkPath, target);
-  return `${outcome.padEnd(8)} ${name}`;
+  return `${outcome.padEnd(8)} ${CONFIG_DIRECTORY}`;
 };
 
 const checkOut = async (directory, ref) => {
@@ -240,13 +172,6 @@ const reportAll = async (steps) => {
   }
 };
 
-const linkEverything = async () => {
-  for (const name of LINKED_DIRECTORIES) console.log(await linkConfigDirectory(name));
-  const skills = await listSkills();
-  for (const consumer of SKILL_DIRECTORIES)
-    for (const line of await linkSkills(consumer, skills)) console.log(line);
-};
-
 const selectRepositories = (names) =>
   names.map((name) => {
     const found = REFERENCE_REPOSITORIES.find(({ url }) => basename(url, ".git") === name);
@@ -257,7 +182,7 @@ const selectRepositories = (names) =>
 const main = async ([flag, ...names]) => {
   if (flag === "--only") return reportAll(selectRepositories(names).map(prepareRepository));
   if (flag !== undefined) throw new Error(`Unknown option ${flag}; the only one is --only.`);
-  await linkEverything();
+  console.log(await linkConfigDirectory());
   await reportAll([...REFERENCE_REPOSITORIES.map(prepareRepository), ...RFCS.map(downloadRfc)]);
 };
 
