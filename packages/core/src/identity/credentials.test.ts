@@ -18,13 +18,12 @@ import { byteString, checkProperty, integer, pick } from "../testing/arbitraries
 import { Arbitrary, Effect, Option } from "effect";
 import { Digest, KeyFormat, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
-import { makeServerIdentity, tlsLayer } from "../index";
+import { makeServerIdentity, type ServerCredentialOptions, tlsLayer } from "../index";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
 import { h3 } from "../testing/client-hello";
 
-type Options = Parameters<typeof makeServerIdentity>[0];
 const check = (
-  privateKey: Options["privateKey"],
+  privateKey: ServerCredentialOptions["privateKey"],
   ...certificateChain: [Uint8Array, ...Uint8Array[]]
 ) => makeServerIdentity({ privateKey, certificateChain, protocols: [h3] });
 

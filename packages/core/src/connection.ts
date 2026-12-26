@@ -10,6 +10,7 @@ import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
 import { retryTranscript } from "./handshake/schedule";
 import {
+  credentialAt,
   type ServerIdentity,
   type SigningIdentity,
   signingIdentity,
@@ -115,7 +116,12 @@ const answer = Effect.fnUntraced(function* (
   offer: ReadyFields,
   transcript: Uint8Array,
 ) {
-  const { flight, pending } = yield* buildFlight(identity, transportParameters, offer, transcript);
+  const { flight, pending } = yield* buildFlight(
+    credentialAt(identity, offer.credential),
+    transportParameters,
+    offer,
+    transcript,
+  );
   return { next: State.AwaitingFinished(pending), event: ConnectionEvent.ServerFlight(flight) };
 });
 

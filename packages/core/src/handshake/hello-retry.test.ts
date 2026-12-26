@@ -4,7 +4,7 @@ import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseSecondHello } from "./hello-retry";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
-import { parseOpening, type RetryFields } from "./negotiation";
+import { parseOpening, type RetryFields, type ServerPreferences } from "./negotiation";
 import {
   clientHello,
   type ClientHelloFields,
@@ -26,7 +26,13 @@ const group = (id: number): NamedGroup =>
 
 const x25519 = group(X25519);
 
-const identity = { protocols: [h3], signatureScheme: 0x807 };
+const identity = { protocols: [h3], credentials: [{ signatureScheme: 0x807 }] };
+
+/** Only the second credential matches the client's signature schemes. */
+const mixedIdentity = {
+  protocols: [h3],
+  credentials: [{ signatureScheme: 0x805 }, { signatureScheme: 0x403 }],
+} satisfies ServerPreferences;
 
 /** A key share of the shape its group's encoding requires (RFC 8446 §4.2.8.2). */
 const shareKey = (id: number) =>
@@ -87,11 +93,13 @@ const base = {
 const hello = (fields: Partial<ClientHelloFields>) => clientHello({ ...base, ...fields });
 
 /** The opening of a first ClientHello that shares no key the server can use. */
-const retryOpening = (first: Uint8Array): RetryFields => {
-  const opening = Result.getOrThrow(parseOpening(first, identity));
+const retryOpeningFor = (first: Uint8Array, preferences: ServerPreferences): RetryFields => {
+  const opening = Result.getOrThrow(parseOpening(first, preferences));
   if (opening._tag !== "Retry") throw new Error("The first ClientHello must need a retry.");
   return opening;
 };
+
+const retryOpening = (first: Uint8Array) => retryOpeningFor(first, identity);
 
 /** The fields a retried ClientHello that shares `key` for X25519 must produce. */
 const readyFields = (key: Uint8Array) =>
@@ -99,6 +107,7 @@ const readyFields = (key: Uint8Array) =>
     share: { group: x25519, key },
     protocol: h3,
     transportParameters: Uint8Array.of(7),
+    credential: 0,
   });
 
 /** Group lists a client may offer, from one with no group the server supports to both of them. */
@@ -132,6 +141,7 @@ it.effect("retries for a group both endpoints support, and fails when they share
               share: { group: group(selected), key: shareKey(selected) },
               protocol: h3,
               transportParameters: Uint8Array.of(7),
+              credential: 0,
             }),
           );
         } else if (mutual.length > 0) {
@@ -219,6 +229,19 @@ it.effect("accepts a retried ClientHello that changes only what RFC 8446 §4.1.2
       }),
   ),
 );
+
+it("keeps the credential chosen from the first ClientHello", () => {
+  const opening = retryOpeningFor(hello({}), mixedIdentity);
+  const second = hello({ shares: sharesOf(X25519) });
+  expect(parseSecondHello(opening, second, mixedIdentity)).toEqual(
+    Result.succeed({
+      share: { group: x25519, key: shareKey(X25519) },
+      protocol: h3,
+      transportParameters: Uint8Array.of(7),
+      credential: 1,
+    }),
+  );
+});
 
 it("allows a retried ClientHello to add or remove padding (RFC 8446 §4.1.2)", () => {
   const padded = hello({ extra: [padding([0, 0])] });

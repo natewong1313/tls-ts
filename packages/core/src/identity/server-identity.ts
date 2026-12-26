@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Array as Arr, Effect } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
 import { InvalidServerIdentity } from "../errors";
 import { HandshakeType } from "../wire/codes";
@@ -6,8 +6,8 @@ import { join, message, snapshot, u16, vector } from "../wire/writer";
 import { validateCredentials } from "./credentials";
 import { SIGNATURE_SCHEMES, type ServerKeyAlgorithm } from "./signature-scheme";
 
-/** What a caller chooses about a server, for all its connections. */
-export interface ServerIdentityOptions {
+/** One certificate chain and the key that signs with it. */
+export interface ServerCredentialOptions {
   /**
    * DER certificates, leaf first.
    *
@@ -15,14 +15,28 @@ export interface ServerIdentityOptions {
    */
   readonly certificateChain: readonly [Uint8Array, ...Uint8Array[]];
   readonly privateKey: Signature.PrivateKey<ServerKeyAlgorithm>;
+}
+
+/** What a caller chooses about a server with one certificate chain. */
+export interface ServerIdentityOptions extends ServerCredentialOptions {
   /** ALPN names in order of preference, each 1 to 255 bytes. */
   readonly protocols: readonly Uint8Array[];
 }
 
-/** What a handshake uses of a checked server configuration. */
-export interface SigningIdentity {
-  /** ALPN names in order of preference. */
+/** What a caller chooses about a server that tries several certificate chains. */
+export interface ServerCredentialsOptions {
+  /** ALPN names in order of preference, each 1 to 255 bytes. */
   readonly protocols: readonly Uint8Array[];
+  /**
+   * At least one certificate chain and its key, in the order the server tries them.
+   *
+   * A handshake uses the first one whose signature scheme the client offers.
+   */
+  readonly credentials: readonly [ServerCredentialOptions, ...ServerCredentialOptions[]];
+}
+
+/** One checked certificate chain and signing key. */
+export interface ServerCredential {
   /** The one signature scheme the private key can sign with. */
   readonly signatureScheme: number;
   /** The encoded Certificate message. */
@@ -31,6 +45,14 @@ export interface SigningIdentity {
   readonly certificateVerify: (
     transcriptHash: Uint8Array,
   ) => Effect.Effect<Uint8Array, CryptoError.CryptoError, Signature.Signature>;
+}
+
+/** What a handshake uses of a checked server configuration. */
+export interface SigningIdentity {
+  /** ALPN names in order of preference. */
+  readonly protocols: readonly Uint8Array[];
+  /** At least one credential, in server preference order. */
+  readonly credentials: readonly [ServerCredential, ...ServerCredential[]];
 }
 
 const SigningIdentityId: unique symbol = Symbol("tls-ts/SigningIdentity");
@@ -47,6 +69,17 @@ export interface ServerIdentity {
 
 /** Opens an identity for the handshake; `index.ts` does not export it. */
 export const signingIdentity = (identity: ServerIdentity) => identity[SigningIdentityId];
+
+/**
+ * The credential at `index`.
+ *
+ * A connection stores only an index it selected from this identity, so a missing one is a defect.
+ */
+export const credentialAt = (identity: SigningIdentity, index: number): ServerCredential => {
+  const credential = identity.credentials[index];
+  if (credential === undefined) throw new RangeError(`No credential at index ${index}.`);
+  return credential;
+};
 
 const MIN_RSA_BITS = 2048;
 
@@ -74,37 +107,32 @@ const signedContent = (transcriptHash: Uint8Array) =>
     transcriptHash,
   );
 
-/**
- * Checks and encodes a server's configuration. Call it once, before serving.
- *
- * Credentials or ALPN names it cannot serve fail with `InvalidServerIdentity`.
- */
-export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* ({
+/** The credential pairs a caller configured, in server order. */
+const credentialOptions = (
+  options: ServerIdentityOptions | ServerCredentialsOptions,
+): readonly ServerCredentialOptions[] =>
+  "credentials" in options ? options.credentials : [options];
+
+/** Copies a chain before the first suspension, keeping the key as the caller gave it. */
+const copyCredential = ({ certificateChain, privateKey }: ServerCredentialOptions) => ({
+  certificateChain: certificateChain.map(snapshot),
+  privateKey,
+});
+
+/** Checks one credential pair, and encodes the messages a handshake sends from it. */
+const makeCredential = Effect.fnUntraced(function* ({
   certificateChain,
   privateKey,
-  protocols,
-}: ServerIdentityOptions) {
-  if (!isServable(privateKey.algorithm)) {
-    return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
-  }
-  if (protocols.length === 0 || protocols.some(({ length }) => length < 1 || length > 255)) {
-    return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
-  }
-  if (!certificateChain.length || certificateChain.some(({ length }) => length === 0)) {
-    return yield* invalid("the chain must contain nonempty certificates.");
-  }
-  if (certificateChain.reduce((size, cert) => size + 5 + cert.length, 4) > 0xffffff) {
-    return yield* invalid("the Certificate message exceeds the 24-bit handshake length.");
-  }
-  const chain = certificateChain.map(snapshot);
-  const names = protocols.map(snapshot);
-  yield* validateCredentials({ certificateChain: chain, privateKey });
+}: {
+  readonly certificateChain: readonly Uint8Array[];
+  readonly privateKey: Signature.PrivateKey<ServerKeyAlgorithm>;
+}) {
+  yield* validateCredentials({ certificateChain, privateKey });
   const scheme = SIGNATURE_SCHEMES[privateKey.algorithm._tag];
-  const signing: SigningIdentity = {
-    protocols: names,
+  return {
     signatureScheme: scheme.id,
-    certificate: encodeCertificate(chain),
-    certificateVerify: (transcriptHash) =>
+    certificate: encodeCertificate(certificateChain),
+    certificateVerify: (transcriptHash: Uint8Array) =>
       Signature.Signature.use((signatures) =>
         signatures.sign(privateKey, signedContent(transcriptHash)),
       ).pipe(
@@ -116,7 +144,42 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
           ),
         ),
       ),
-  };
+  } satisfies ServerCredential;
+});
+
+/**
+ * Checks and encodes a server's configuration. Call it once, before serving.
+ *
+ * A caller gives either one credential pair or a nonempty list in server order. Every pair is
+ * checked; a handshake uses the first whose signature scheme the client offers. Credentials or ALPN
+ * names it cannot serve fail with `InvalidServerIdentity`.
+ */
+export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* (
+  options: ServerIdentityOptions | ServerCredentialsOptions,
+) {
+  const configured = credentialOptions(options);
+  const credentials = configured.map(copyCredential);
+  const names = options.protocols.map(snapshot);
+  if (!Arr.isArrayNonEmpty(credentials)) {
+    return yield* invalid("it needs at least one credential.");
+  }
+  if (names.length === 0 || names.some(({ length }) => length < 1 || length > 255)) {
+    return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
+  }
+  for (const { privateKey, certificateChain } of credentials) {
+    if (!isServable(privateKey.algorithm)) {
+      return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
+    }
+
+    if (!certificateChain.length || certificateChain.some(({ length }) => length === 0)) {
+      return yield* invalid("the chain must contain nonempty certificates.");
+    }
+    if (certificateChain.reduce((size, cert) => size + 5 + cert.length, 4) > 0xffffff) {
+      return yield* invalid("the Certificate message exceeds the 24-bit handshake length.");
+    }
+  }
+  const checked = yield* Effect.forEach(credentials, makeCredential);
+  const signing: SigningIdentity = { protocols: names, credentials: checked };
   const identity: ServerIdentity = { [SigningIdentityId]: signing };
   return Object.freeze(identity);
 });

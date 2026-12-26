@@ -8,6 +8,8 @@ export {
   makeServerIdentity,
   QuicProtocolViolation,
   type ServerConnection,
+  type ServerCredentialOptions,
+  type ServerCredentialsOptions,
   type ServerFlightEvent,
   type ServerIdentity,
   type ServerIdentityOptions,

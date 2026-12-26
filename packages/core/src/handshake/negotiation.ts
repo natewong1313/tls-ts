@@ -22,8 +22,8 @@ import { NAMED_GROUPS, type NamedGroup } from "./named-group";
 export interface ServerPreferences {
   /** ALPN names in order of preference. */
   readonly protocols: readonly Uint8Array[];
-  /** The one signature scheme the private key can sign with. */
-  readonly signatureScheme: number;
+  /** What the server can sign with, in server preference order. */
+  readonly credentials: readonly { readonly signatureScheme: number }[];
 }
 
 /** The key share the server chose from the client's. */
@@ -37,6 +37,8 @@ export interface ReadyFields {
   readonly share: ClientShare;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
+  /** The chosen credential's position in the server's list. */
+  readonly credential: number;
 }
 
 /** What the server has from a ClientHello it needs a retry to answer. */
@@ -47,6 +49,8 @@ export interface RetryFields {
   readonly transportParameters: Uint8Array;
   /** The first ClientHello, whose fields the retried one must repeat (RFC 8446 §4.1.2). */
   readonly hello: ClientHello;
+  /** The credential chosen from the first ClientHello, which the retry must keep using. */
+  readonly credential: number;
 }
 
 /** What the server can do with a first ClientHello. */
@@ -63,6 +67,8 @@ interface HelloOffer {
   readonly shares: ReadonlyMap<number, Uint8Array>;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
+  /** The signature schemes the client offers (RFC 8446 §4.2.3). */
+  readonly signatureSchemes: readonly number[];
 }
 
 /** An extension that holds one vector and nothing else. */
@@ -173,10 +179,21 @@ const checkLegacyFields = ({
     : illegal("Expected null compression.");
 };
 
-/** Reads what a ClientHello offers, leaving the choice of key share to its caller. */
+/** The first credential whose signature scheme the client offers. */
+const selectCredential = (
+  { credentials }: ServerPreferences,
+  offered: readonly number[],
+): Result.Result<number, TlsAlert> => {
+  const index = credentials.findIndex(({ signatureScheme }) => offered.includes(signatureScheme));
+  return index === -1
+    ? refuse(Alert.HandshakeFailure, "No shared signature scheme.")
+    : Result.succeed(index);
+};
+
+/** Reads what a ClientHello offers, leaving the choice of credential and key share to its caller. */
 export const readOffer = (
   hello: ClientHello,
-  { protocols, signatureScheme }: ServerPreferences,
+  { protocols }: ServerPreferences,
 ): Result.Result<HelloOffer, HandshakeError> =>
   Result.gen(function* () {
     const { extensions } = hello;
@@ -188,9 +205,7 @@ export const readOffer = (
     if (!suites.includes(TLS_AES_128_GCM_SHA256)) {
       return yield* refuse(Alert.HandshakeFailure, "TLS_AES_128_GCM_SHA256 required.");
     }
-    if (!(yield* readCodeList(extensions, SIGNATURE_ALGORITHMS)).includes(signatureScheme)) {
-      return yield* refuse(Alert.HandshakeFailure, "No shared signature scheme.");
-    }
+    const signatureSchemes = yield* readCodeList(extensions, SIGNATURE_ALGORITHMS);
     const groups = yield* readCodeList(extensions, SUPPORTED_GROUPS);
     const shares = yield* readShares(groups, yield* readList(extensions, KEY_SHARE));
     const protocol = yield* selectProtocol(protocols, yield* readList(extensions, ALPN));
@@ -199,7 +214,7 @@ export const readOffer = (
       ExtensionType.QuicTransportParameters,
       Alert.MissingExtension,
     );
-    return { groups, shares, protocol, transportParameters: parameters.bytes };
+    return { groups, shares, protocol, transportParameters: parameters.bytes, signatureSchemes };
   });
 
 /** Checks that a share has the encoding of its group (RFC 8446 §4.2.8.2). */
@@ -215,19 +230,20 @@ export const shareFor = (
 const choose = (
   hello: ClientHello,
   { groups, shares, protocol, transportParameters }: HelloOffer,
+  credential: number,
 ): Result.Result<Opening, HandshakeError> => {
   for (const group of NAMED_GROUPS) {
     const key = shares.get(group.id);
     if (key !== undefined) {
       return Result.map(shareFor(group, key), (share) =>
-        Opening.Ready({ share, protocol, transportParameters }),
+        Opening.Ready({ share, protocol, transportParameters, credential }),
       );
     }
   }
   const group = NAMED_GROUPS.find(({ id }) => groups.includes(id));
   return group === undefined
     ? refuse(Alert.HandshakeFailure, "No shared group.")
-    : Result.succeed(Opening.Retry({ group, transportParameters, hello }));
+    : Result.succeed(Opening.Retry({ group, transportParameters, hello, credential }));
 };
 
 /**
@@ -242,5 +258,7 @@ export const parseOpening = (
 ): Result.Result<Opening, HandshakeError> =>
   Result.gen(function* () {
     const hello = yield* readClientHello(message);
-    return yield* choose(hello, yield* readOffer(hello, preferences));
+    const offer = yield* readOffer(hello, preferences);
+    const credential = yield* selectCredential(preferences, offer.signatureSchemes);
+    return yield* choose(hello, offer, credential);
   });
