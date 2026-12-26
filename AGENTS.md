@@ -29,43 +29,46 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 ## Where things live
 
-| Change                                       | Files                                            |
-| -------------------------------------------- | ------------------------------------------------ |
-| One server handshake, its states and events  | `packages/core/src/connection.ts`                |
-| Protocol codes, `Width`                      | `packages/core/src/wire/codes.ts`                |
-| Handshake framing, `TlsReader`               | `packages/core/src/wire/reader.ts`               |
-| Byte writers, `snapshot`                     | `packages/core/src/wire/writer.ts`               |
-| ClientHello parsing                          | `packages/core/src/handshake/client-hello.ts`    |
-| Version, suite, ALPN and key share choice    | `packages/core/src/handshake/negotiation.ts`     |
-| The ClientHello after a HelloRetryRequest    | `packages/core/src/handshake/hello-retry.ts`     |
-| Key schedule, transcript hash, Finished MAC  | `packages/core/src/handshake/schedule.ts`        |
-| NewSessionTicket, sealed ticket state        | `packages/core/src/handshake/session-ticket.ts`  |
-| PSK offer, identity choice, binder check     | `packages/core/src/handshake/pre-shared-key.ts`  |
-| ServerHello, HelloRetryRequest, the flight   | `packages/core/src/handshake/server-flight.ts`   |
-| Certificate chain, CertificateVerify signing | `packages/core/src/identity/server-identity.ts`  |
-| Startup credential checks                    | `packages/core/src/identity/credentials.ts`      |
-| Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`                    |
-| Signature schemes                            | `packages/core/src/identity/signature-scheme.ts` |
-| Named groups and key shares                  | `packages/core/src/handshake/named-group.ts`     |
-| ML-KEM-768 encapsulation, its sizes          | `packages/core/src/identity/kem.ts`              |
-| Cryptography layer                           | `packages/core/src/tls-layer.ts`                 |
-| Shared handshake API                         | `packages/core/src/index.ts`                     |
-| Effect API                                   | `packages/effect-sdk/src/index.ts`               |
-| Test fixtures, independent encoders          | `packages/core/src/testing/`                     |
-| Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts`       |
-| Native TypeScript API                        | `packages/sdk/src/index.ts`                      |
-| The private handshake package                | `packages/core/package.json`                     |
-| What works, and what does not                | `docs/progress.md`                               |
-| Comparison with rustls                       | `docs/comparison.md`                             |
-| Cutting a release, npm trusted publishing    | `docs/release.md`                                |
-| Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)         |
-| Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md`       |
-| Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`        |
-| Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`                   |
-| pi config, MCP servers                       | `.pi/`                                           |
-| Skills                                       | `.agents/skills/`                                |
-| What the published tarball must do           | `dev-tooling/package-check/`                     |
-| What CI runs                                 | `.github/workflows/verify.yml`                   |
+| Change                                       | Files                                              |
+| -------------------------------------------- | -------------------------------------------------- |
+| One server handshake, its states and events  | `packages/core/src/connection.ts`                  |
+| Protocol codes, `Width`                      | `packages/core/src/wire/codes.ts`                  |
+| Handshake framing, `TlsReader`               | `packages/core/src/wire/reader.ts`                 |
+| Byte writers, `snapshot`                     | `packages/core/src/wire/writer.ts`                 |
+| ClientHello parsing                          | `packages/core/src/handshake/client-hello.ts`      |
+| Version, suite, ALPN and key share choice    | `packages/core/src/handshake/negotiation.ts`       |
+| The ClientHello after a HelloRetryRequest    | `packages/core/src/handshake/hello-retry.ts`       |
+| Key schedule, transcript hash, Finished MAC  | `packages/core/src/handshake/schedule.ts`          |
+| NewSessionTicket, sealed ticket state        | `packages/core/src/handshake/session-ticket.ts`    |
+| PSK offer, identity choice, binder check     | `packages/core/src/handshake/pre-shared-key.ts`    |
+| ServerHello, HelloRetryRequest, the flight   | `packages/core/src/handshake/server-flight.ts`     |
+| Certificate chain, CertificateVerify signing | `packages/core/src/identity/server-identity.ts`    |
+| Client Certificate and CertificateVerify     | `packages/core/src/identity/client-certificate.ts` |
+| Client authentication, CertificateRequest    | `packages/core/src/handshake/client-auth.ts`       |
+| DER element framing                          | `packages/core/src/identity/der.ts`                |
+| Startup credential checks                    | `packages/core/src/identity/credentials.ts`        |
+| Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`                      |
+| Signature schemes                            | `packages/core/src/identity/signature-scheme.ts`   |
+| Named groups and key shares                  | `packages/core/src/handshake/named-group.ts`       |
+| ML-KEM-768 encapsulation, its sizes          | `packages/core/src/identity/kem.ts`                |
+| Cryptography layer                           | `packages/core/src/tls-layer.ts`                   |
+| Shared handshake API                         | `packages/core/src/index.ts`                       |
+| Effect API                                   | `packages/effect-sdk/src/index.ts`                 |
+| Test fixtures, independent encoders          | `packages/core/src/testing/`                       |
+| Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts`         |
+| Native TypeScript API                        | `packages/sdk/src/index.ts`                        |
+| The private handshake package                | `packages/core/package.json`                       |
+| What works, and what does not                | `docs/progress.md`                                 |
+| Comparison with rustls                       | `docs/comparison.md`                               |
+| Cutting a release, npm trusted publishing    | `docs/release.md`                                  |
+| Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)           |
+| Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md`         |
+| Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`          |
+| Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`                     |
+| pi config, MCP servers                       | `.pi/`                                             |
+| Skills                                       | `.agents/skills/`                                  |
+| What the published tarball must do           | `dev-tooling/package-check/`                       |
+| What CI runs                                 | `.github/workflows/verify.yml`                     |
 
 ## Local rules
 

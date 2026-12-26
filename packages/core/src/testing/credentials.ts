@@ -11,6 +11,7 @@ import {
   id_ce_basicConstraints,
   id_ce_extKeyUsage,
   id_ce_keyUsage,
+  id_kp_clientAuth,
   id_kp_serverAuth,
   KeyUsage,
   KeyUsageFlags,
@@ -23,8 +24,6 @@ import {
 } from "@peculiar/asn1-x509";
 import { Effect } from "effect";
 import { Digest, KeyFormat, Signature } from "effect/crypto";
-import type { ServerIdentityOptions } from "../identity/server-identity";
-import type { ServerKeyAlgorithm } from "../identity/signature-scheme";
 
 const name = (commonName: string) =>
   new Name([
@@ -52,20 +51,20 @@ const validity = new Validity({
 
 const issue = Effect.fnUntraced(function* (
   signer: Signature.PrivateKey<Signature.Ed25519>,
-  publicKey: KeyFormat.PublicKey<ServerKeyAlgorithm>,
+  spki: SubjectPublicKeyInfo,
   subject: Name,
   serial: number,
   extensions: Extensions,
+  version: Version = Version.v3,
 ) {
-  const spki = yield* KeyFormat.encode(KeyFormat.spki, publicKey);
   const tbsCertificate = new TBSCertificate({
-    version: Version.v3,
+    version,
     serialNumber: Uint8Array.of(serial).buffer,
     issuer,
     subject,
     signature: signatureAlgorithm,
     validity,
-    subjectPublicKeyInfo: AsnParser.parse(spki, SubjectPublicKeyInfo),
+    subjectPublicKeyInfo: spki,
     extensions,
   });
   const bytes = new Uint8Array(AsnSerializer.serialize(tbsCertificate));
@@ -81,18 +80,49 @@ const issue = Effect.fnUntraced(function* (
   );
 });
 
-type LeafKeyPair =
-  | Signature.KeyPair<Signature.Ed25519>
-  | Signature.KeyPair<Signature.Ecdsa<"P-256">>
-  | Signature.KeyPair<Signature.RsaPss>;
+/** The usage extensions a test leaf certificate carries. */
+export interface LeafUsage {
+  /** The key usage flags, or `null` to leave the extension out. */
+  readonly keyUsage?: KeyUsageFlags | null;
+  /** The extended key usage OIDs, or `null` to leave the extension out. */
+  readonly extendedKeyUsage?: readonly string[] | null;
+  /** Write keyUsage twice, which a certificate must not do. */
+  readonly duplicateKeyUsage?: boolean;
+}
 
-const credentials = Effect.fnUntraced(function* ({ privateKey, publicKey }: LeafKeyPair) {
+/** The leaf extensions a test writes, which a case changes to break one rule. */
+export const leafExtensions = ({
+  keyUsage = KeyUsageFlags.digitalSignature,
+  extendedKeyUsage = [id_kp_clientAuth],
+  duplicateKeyUsage = false,
+}: LeafUsage = {}) => {
+  const usage = keyUsage === null ? [] : [extension(id_ce_keyUsage, new KeyUsage(keyUsage))];
+  return new Extensions([
+    extension(id_ce_basicConstraints, new BasicConstraints({ cA: false })),
+    ...usage,
+    ...(duplicateKeyUsage ? usage : []),
+    ...(extendedKeyUsage === null
+      ? []
+      : [extension(id_ce_extKeyUsage, new ExtendedKeyUsage([...extendedKeyUsage]))]),
+  ]);
+};
+
+/** What a test leaf certificate may change besides its usage. */
+export interface LeafCertificateOptions extends LeafUsage {
+  readonly version?: Version;
+  readonly commonName?: string;
+}
+
+/** Issues a leaf and its test root for `spki`, leaf first. */
+export const certificateChain = Effect.fnUntraced(function* (
+  spki: SubjectPublicKeyInfo,
+  { version = Version.v3, commonName = "localhost", ...usage }: LeafCertificateOptions = {},
+) {
   const signatures = yield* Signature.Signature;
   const ca = yield* signatures.generateKeyPair(Signature.ed25519);
-
   const root = yield* issue(
     ca.privateKey,
-    ca.publicKey,
+    AsnParser.parse(yield* KeyFormat.encode(KeyFormat.spki, ca.publicKey), SubjectPublicKeyInfo),
     issuer,
     1,
     new Extensions([
@@ -102,18 +132,31 @@ const credentials = Effect.fnUntraced(function* ({ privateKey, publicKey }: Leaf
   );
   const leaf = yield* issue(
     ca.privateKey,
-    publicKey,
-    name("localhost"),
+    spki,
+    name(commonName),
     2,
-    new Extensions([
-      extension(id_ce_basicConstraints, new BasicConstraints({ cA: false })),
-      extension(id_ce_keyUsage, new KeyUsage(KeyUsageFlags.digitalSignature)),
-      extension(id_ce_extKeyUsage, new ExtendedKeyUsage([id_kp_serverAuth])),
-    ]),
+    leafExtensions(usage),
+    version,
   );
-  const certificateChain: ServerIdentityOptions["certificateChain"] = [leaf, root];
+  return [leaf, root] as const;
+});
+
+type LeafKeyPair =
+  | Signature.KeyPair<Signature.Ed25519>
+  | Signature.KeyPair<Signature.Ecdsa<"P-256">>
+  | Signature.KeyPair<Signature.RsaPss>;
+
+const credentials = Effect.fnUntraced(function* ({ privateKey, publicKey }: LeafKeyPair) {
+  const spki = yield* KeyFormat.encode(KeyFormat.spki, publicKey);
+  const certificateChain = yield* credentialsChain(spki);
   return { certificateChain, privateKey, publicKey };
 });
+
+/** A server leaf and its test issuer, for a key pair this file generated. */
+const credentialsChain = (spki: Uint8Array) =>
+  certificateChain(AsnParser.parse(spki, SubjectPublicKeyInfo), {
+    extendedKeyUsage: [id_kp_serverAuth],
+  });
 
 /** A fresh Ed25519 leaf and its test issuer. */
 export const ed25519Credentials = Signature.Signature.use((s) =>

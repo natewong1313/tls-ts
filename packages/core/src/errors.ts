@@ -5,13 +5,22 @@ import type { CryptoError } from "effect/crypto";
 export const Alert = {
   UnexpectedMessage: 10,
   HandshakeFailure: 40,
+  BadCertificate: 42,
+  UnsupportedCertificate: 43,
+  CertificateRevoked: 44,
+  CertificateExpired: 45,
+  CertificateUnknown: 46,
   IllegalParameter: 47,
+  UnknownCa: 48,
+  AccessDenied: 49,
   DecodeError: 50,
   DecryptError: 51,
   ProtocolVersion: 70,
   InternalError: 80,
   MissingExtension: 109,
+  UnsupportedExtension: 110,
   UnrecognizedName: 112,
+  CertificateRequired: 116,
   NoApplicationProtocol: 120,
 } as const;
 

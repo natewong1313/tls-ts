@@ -8,12 +8,18 @@ export {
   type ServerFlightEvent,
 } from "./connection";
 export {
+  Alert,
   type HandshakeError,
   InvalidServerIdentity,
   InvalidSessionTickets,
   QuicProtocolViolation,
   TlsAlert,
 } from "./errors";
+export {
+  type ClientAuthentication,
+  type ClientCertificateRejection,
+  type ClientCertificateVerdict,
+} from "./handshake/client-auth";
 export {
   makeServerIdentity,
   type ServerCredentialOptions,

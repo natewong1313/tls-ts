@@ -5,6 +5,7 @@ export const HandshakeType = {
   NewSessionTicket: 4,
   EncryptedExtensions: 8,
   Certificate: 11,
+  CertificateRequest: 13,
   CertificateVerify: 15,
   Finished: 20,
   MessageHash: 254,

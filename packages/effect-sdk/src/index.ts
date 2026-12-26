@@ -1,5 +1,8 @@
 export {
   CipherSuite,
+  type ClientAuthentication,
+  type ClientCertificateRejection,
+  type ClientCertificateVerdict,
   type CompleteEvent,
   ConnectionEvent,
   createServerConnection,

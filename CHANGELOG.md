@@ -7,6 +7,15 @@ publish means.
 
 ## Unreleased
 
+- The `clientAuthentication` connection option asks the client for a certificate, in both SDKs. The
+  package checks the message structure, every certificate as one DER X.509 v3 value, the leaf's usage
+  and key, and the client's CertificateVerify, then hands copies of the chain to the caller's `verify`.
+  There is no built-in trust store or path building. `required` defaults to `true`, and only exactly
+  `"trusted"` accepts the client. A client-authenticated connection runs a full handshake: `tickets`
+  and `clientAuthentication` cannot both be given.
+- `Complete` gains `clientCertificateChain`, an `Option` in the Effect API and `undefined` in the
+  native API, carrying the authenticated DER chain after the client Finished verifies.
+- `TlsAlert.description` can now be one of the client certificate alerts.
 - `namedGroups` opts a server into X25519MLKEM768 (RFC 10024), beside `cipherSuites` and in server
   preference order. It is off by default, and `makeServerIdentity` fails with `InvalidServerIdentity` on
   a runtime without ML-KEM-768 instead of downgrading. Both SDKs export the group codes as `NamedGroup`.

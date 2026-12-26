@@ -45,7 +45,8 @@ const CLIENT_HELLO = {
 const subtle = (run: (api: SubtleCrypto) => Promise<ArrayBuffer>) =>
   Effect.promise(async () => new Uint8Array(await run(crypto.subtle)));
 
-const digest = (name: HashName, ...parts: readonly Uint8Array[]) =>
+/** A digest from WebCrypto, which shares no code with the package's schedule. */
+export const digest = (name: HashName, ...parts: readonly Uint8Array[]) =>
   subtle((c) => c.digest(name, Bytes.concat(parts)));
 
 const hmac = (name: HashName, key: Uint8Array, data: Uint8Array) =>
@@ -93,7 +94,7 @@ const finishedOverHash = (name: HashName, baseKey: Uint8Array, transcriptHash: U
   );
 
 /** verify_data over the messages named, which is how Finished and a PSK binder are computed. */
-const finishedTag = (name: HashName, baseKey: Uint8Array, ...parts: Uint8Array[]) =>
+export const finishedTag = (name: HashName, baseKey: Uint8Array, ...parts: Uint8Array[]) =>
   Effect.flatMap(digest(name, ...parts), (transcript) =>
     finishedOverHash(name, baseKey, transcript),
   );

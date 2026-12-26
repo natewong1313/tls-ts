@@ -3,6 +3,7 @@ import { Array as Arr, Effect, ManagedRuntime, Option, Redacted } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
   CipherSuite as CoreCipherSuite,
+  type ClientAuthentication as EffectClientAuthentication,
   ConnectionEvent as EffectConnectionEvent,
   createServerConnection as createEffectConnection,
   type ServerIdentity as EffectServerIdentity,
@@ -112,6 +113,13 @@ export interface CompleteEvent {
    * issues a ticket twice.
    */
   readonly sessionTickets: readonly Uint8Array[];
+  /**
+   * The client's authenticated DER chain, leaf first.
+   *
+   * It is `undefined` when the caller asked for no client certificate, and when a client that could
+   * decline sent none.
+   */
+  readonly clientCertificateChain: readonly Uint8Array[] | undefined;
 }
 
 /**
@@ -503,9 +511,14 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       serverApplicationSecret: new Secret<Uint8Array>(Redacted.value(serverApplicationSecret)),
       resumed,
     }),
-    Complete: ({ clientApplicationSecret, sessionTickets }): CompleteEvent => ({
+    Complete: ({
+      clientApplicationSecret,
+      sessionTickets,
+      clientCertificateChain,
+    }): CompleteEvent => ({
       clientApplicationSecret: new Secret<Uint8Array>(Redacted.value(clientApplicationSecret)),
       sessionTickets,
+      clientCertificateChain: Option.getOrUndefined(clientCertificateChain),
     }),
   });
 
@@ -529,15 +542,103 @@ export interface ServerConnection {
   output(): readonly ConnectionEvent[];
 }
 
-/** What a caller chooses about one connection. */
-export interface ServerConnectionOptions {
+/** The certificate alerts a native verifier may name (RFC 8446 §6.2). */
+export type ClientCertificateRejection =
+  | "bad_certificate"
+  | "certificate_revoked"
+  | "certificate_expired"
+  | "certificate_unknown"
+  | "unknown_ca"
+  | "access_denied";
+
+/** What a native verifier decides about a client's certificate chain. */
+export type ClientCertificateVerdict = "trusted" | ClientCertificateRejection;
+
+/**
+ * How a caller authenticates a client's certificate chain.
+ *
+ * The package checks the message structure, the certificates' DER and X.509 shape, the leaf's usage
+ * and key, and that the client holds the key. It does not build a path, check names, dates or
+ * revocation, or consult a trust store: `verify` owns all of that.
+ */
+export interface ClientAuthentication {
   /**
-   * Issues resumption tickets after the client Finished, and accepts the ones it issued.
+   * Decides whether the chain is trusted.
    *
-   * Omit it to issue none and to answer a PSK offer with a full handshake.
+   * It receives the DER chain, leaf first, as copies, and runs only after the client has proved it
+   * holds the leaf key. Return exactly `"trusted"` to accept the client, or the certificate alert
+   * that rejects it. A callback that throws, rejects or returns anything else ends the handshake
+   * with `internal_error`. What it threw is logged, and the peer never learns why.
    */
-  readonly tickets?: SessionTickets;
+  readonly verify: (
+    chain: readonly Uint8Array[],
+  ) => ClientCertificateVerdict | Promise<ClientCertificateVerdict>;
+  /**
+   * Whether a client that sends no certificate is refused.
+   *
+   * Omit it for `true`.
+   */
+  readonly required?: boolean;
 }
+
+/**
+ * What a caller chooses about one connection.
+ *
+ * `tickets` and `clientAuthentication` cannot both be given: a resumed handshake carries no client
+ * Certificate (RFC 8446 §4.4), so a ticket would skip the check. At run time `clientAuthentication`
+ * wins.
+ */
+export type ServerConnectionOptions =
+  | {
+      /**
+       * Issues resumption tickets after the client Finished, and accepts the ones it issued.
+       *
+       * Omit it to issue none and to answer a PSK offer with a full handshake.
+       */
+      readonly tickets?: SessionTickets;
+      readonly clientAuthentication?: never;
+    }
+  | {
+      /**
+       * Asks the client for a certificate, and checks the chain it sends.
+       *
+       * The connection then issues no ticket and accepts no PSK, so it always runs a full handshake.
+       * The server application secret is released with the flight, before the client is
+       * authenticated: send nothing meant only for an authenticated client until `Complete`.
+       */
+      readonly clientAuthentication: ClientAuthentication;
+      readonly tickets?: never;
+    };
+
+/** A native verifier that threw or rejected with `cause`; the peer sees `internal_error`. */
+class VerifierFailure {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    this.cause = cause;
+  }
+}
+
+/** The alert for a failure of the server's own (RFC 8446 §6.2). */
+const INTERNAL_ERROR = 80;
+
+/** Wraps a native verifier in the Effect one the core runs after the client proves possession. */
+const coreAuthentication = ({
+  verify,
+  required,
+}: ClientAuthentication): EffectClientAuthentication => ({
+  verify: (chain) =>
+    Effect.tryPromise({
+      try: async () => verify(chain),
+      catch: (cause) => new VerifierFailure(cause),
+    }).pipe(
+      Effect.tapError(({ cause }) =>
+        Effect.logError("The client certificate verifier failed.", cause),
+      ),
+      Effect.orDie,
+    ),
+  ...(required === undefined ? {} : { required }),
+});
 
 /**
  * Starts one server handshake.
@@ -550,12 +651,16 @@ export const createServerConnection = (
   transportParameters: Uint8Array,
   options?: ServerConnectionOptions,
 ): ServerConnection => {
+  const authentication = options?.clientAuthentication;
   const chosen = options?.tickets;
-  const tickets = chosen === undefined ? undefined : coreTickets(chosen);
   const connection = createEffectConnection(
     coreIdentity(identity),
     transportParameters,
-    tickets === undefined ? {} : { tickets },
+    authentication === undefined
+      ? chosen === undefined
+        ? {}
+        : { tickets: coreTickets(chosen) }
+      : { clientAuthentication: coreAuthentication(authentication) },
   );
   return {
     read: (completeMessage) =>
@@ -567,6 +672,11 @@ export const createServerConnection = (
             // oxlint-disable-next-line effecttsgo/global-error-in-effect-failure
             QuicProtocolViolation: (error) => Effect.fail(new QuicProtocolViolation(error.message)),
           }),
+          Effect.catchDefect((defect) =>
+            defect instanceof VerifierFailure
+              ? Effect.fail(new TlsAlert(INTERNAL_ERROR, "The client certificate verifier failed."))
+              : Effect.die(defect),
+          ),
         ),
       ),
     output: () => runtime.runSync(connection.output).map(nativeEvent),
