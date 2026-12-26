@@ -21,7 +21,7 @@ import { ed25519Credentials } from "../testing/credentials";
 import { cursor, decodeTicket } from "../testing/session-ticket";
 import { CipherSuite } from "../wire/codes";
 import { suiteFor, type SuiteSchedule } from "./schedule";
-import { ticketIssuer, type TicketContext } from "./session-ticket";
+import { type Resumption, ticketIssuer, type TicketContext } from "./session-ticket";
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
@@ -63,8 +63,8 @@ interface SealedState {
   readonly psk: Uint8Array;
   readonly ageAdd: number;
   readonly issuedAtMillis: number;
+  readonly establishedAtMillis: number;
   readonly lifetimeSeconds: number;
-  readonly protocol: Uint8Array;
   readonly serverName: Uint8Array;
 }
 
@@ -74,13 +74,21 @@ const readState = (plaintext: Uint8Array): SealedState => {
   const suite = at.uint(2);
   const psk = at.take(at.uint(1));
   const ageAdd = at.uint(4);
-  const high = at.uint(4);
-  const issuedAtMillis = high * 2 ** 32 + at.uint(4);
+  const issuedAtMillis = at.uint(4) * 2 ** 32 + at.uint(4);
+  const establishedAtMillis = at.uint(4) * 2 ** 32 + at.uint(4);
   const lifetimeSeconds = at.uint(4);
-  const protocol = at.take(at.uint(1));
   const serverName = at.take(at.uint(1));
   if (!at.done) throw new TypeError("The sealed state has trailing bytes.");
-  return { version, suite, psk, ageAdd, issuedAtMillis, lifetimeSeconds, protocol, serverName };
+  return {
+    version,
+    suite,
+    psk,
+    ageAdd,
+    issuedAtMillis,
+    establishedAtMillis,
+    lifetimeSeconds,
+    serverName,
+  };
 };
 
 /** The ticket did not open, which a wrong key or a changed byte must cause. */
@@ -184,15 +192,18 @@ const context = (
   hostname: Option.Option<string> = Option.none(),
 ): TicketContext => ({
   suite,
-  protocol: h3,
   serverName: hostname,
   masterSecret: () => Effect.succeed(new Uint8Array(32).fill(0x11)),
   transcript: new Uint8Array(),
 });
 
 /** Issues the tickets one connection would send, from a configuration and a context. */
-const issue = (config: SessionTickets, ticketContext: TicketContext) => {
-  const issuer = ticketIssuer(config, ticketContext);
+const issue = (
+  config: SessionTickets,
+  ticketContext: TicketContext,
+  resumption: Option.Option<Resumption> = Option.none(),
+) => {
+  const issuer = ticketIssuer(config, ticketContext, resumption);
   return issuer(wrongFinished()).pipe(Effect.provideService(Clock.Clock, FIXED_CLOCK));
 };
 
@@ -262,8 +273,8 @@ it.effect("issues one ticket per count, each with its own nonce, age add, PSK an
       expect(state.suite).toBe(CipherSuite.Aes128GcmSha256);
       expect(state.ageAdd).toBe(decoded[index].ageAdd);
       expect(state.issuedAtMillis).toBe(NOW);
+      expect(state.establishedAtMillis).toBe(NOW);
       expect(state.lifetimeSeconds).toBe(3600);
-      expect(state.protocol).toEqual(h3);
       expect(state.serverName).toHaveLength(0);
       expect(state.psk).toHaveLength(32);
       expect(decoded[index].extensions).toHaveLength(0);
@@ -281,7 +292,7 @@ it.effect("records the suite and the hostname the configuration named", () =>
     const state = yield* sealedState(KEY, issued[0]);
     expect(state.suite).toBe(CipherSuite.Aes256GcmSha384);
     expect(state.psk).toHaveLength(48);
-    expect(state.protocol).toEqual(h3);
+    expect(state.establishedAtMillis).toBe(NOW);
     expect(new TextDecoder().decode(state.serverName)).toBe("a.example");
   }).pipe(Effect.provide(tlsLayer)),
 );
@@ -294,7 +305,6 @@ it.effect("reveals none of the sealed state in the ticket", () =>
     const state = yield* sealedState(KEY, issued[0]);
     expect(contains(ticket, new TextEncoder().encode("a.example"))).toBe(false);
     expect(contains(ticket, state.psk)).toBe(false);
-    expect(contains(ticket, h3)).toBe(false);
   }).pipe(Effect.provide(tlsLayer)),
 );
 
@@ -467,8 +477,8 @@ for (const suite of [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]) 
             Effect.map(sealedState(KEY, message), (state) => {
               expect(state.suite).toBe(suite);
               expect(state.issuedAtMillis).toBe(NOW);
+              expect(state.establishedAtMillis).toBe(NOW);
               expect(state.lifetimeSeconds).toBe(3600);
-              expect(state.protocol).toEqual(h3);
               expect(state.serverName).toHaveLength(0);
               return state.psk;
             }),

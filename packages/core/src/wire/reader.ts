@@ -51,6 +51,13 @@ export class TlsReader {
     );
   }
 
+  /** Reads a four-byte big-endian value, such as a ticket's obfuscated age (RFC 8446 §4.2.11.1). */
+  readUint32(): Result.Result<number, TlsAlert> {
+    return Result.map(this.readBytes(4), (bytes) =>
+      bytes.reduce((value, byte) => value * 256 + byte, 0),
+    );
+  }
+
   /** Reads a length prefix of `width` bytes, and returns the bytes it covers. */
   readField(width: Width, min = 0, max = MAX_LENGTH): Result.Result<Field, TlsAlert> {
     const start = this.position;

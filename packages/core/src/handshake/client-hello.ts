@@ -32,9 +32,9 @@ export const required = (extensions: Extensions, type: number, missing: Alert) =
 /**
  * Reads the extensions, leaving the contents of each to whoever uses it.
  *
- * This server never resumes a session, so of a first ClientHello's PSK offer it checks only what
- * RFC 8446 requires of every server: that it comes last (§4.2.11), and names its key exchange modes
- * (§4.2.9). A retried ClientHello's offer is compared with the first one separately.
+ * Of a pre_shared_key offer it checks only the framing every server owes: that the extension comes
+ * last (§4.2.11), and that the client named its key exchange modes (§4.2.9). `pre-shared-key.ts`
+ * reads the offer itself.
  */
 const readExtensions = (cursor: TlsReader) =>
   Result.gen(function* () {

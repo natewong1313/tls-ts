@@ -17,6 +17,7 @@ import {
   serverName,
   standard,
 } from "../testing/client-hello";
+import type { PskOffer } from "./pre-shared-key";
 import { suiteFor } from "./schedule";
 
 const X25519 = 29;
@@ -112,16 +113,30 @@ const retryOpeningFor = (first: Uint8Array, preferences: ServerPreferences): Ret
 const retryOpening = (first: Uint8Array) => retryOpeningFor(first, identity);
 
 /** The fields a retried ClientHello that shares `key` for X25519 must produce. */
-const readyFields = (key: Uint8Array, pskDheKe: boolean) =>
+const readyFields = (key: Uint8Array, pskDheKe: boolean, psk = Option.none<PskOffer>()) =>
   Result.succeed({
     share: { group: x25519, key },
     suite: suiteFor(CipherSuite.Aes128GcmSha256),
     protocol: h3,
     transportParameters: Uint8Array.of(7),
-    credential: 0,
+    credential: Result.succeed(0),
     serverName: Option.none(),
     pskDheKe,
+    psk,
   });
+
+/** The offer a retried ClientHello that keeps the identity `psk` wrote must produce. */
+const keptOffer = (message: Uint8Array, age: number): PskOffer => {
+  const bindersOffset = message.length - (2 + 33);
+  return {
+    psks: {
+      identities: [{ identity: Uint8Array.of(9, 9), obfuscatedAge: age }],
+      binders: [new Uint8Array(32).fill(3)],
+      bindersOffset,
+    },
+    truncated: message.subarray(0, bindersOffset),
+  };
+};
 
 /** Group lists a client may offer, from one with no group the server supports to both of them. */
 const GROUP_LISTS: readonly (readonly number[])[] = [
@@ -155,9 +170,10 @@ it.effect("retries for a group both endpoints support, and fails when they share
               protocol: h3,
               transportParameters: Uint8Array.of(7),
               suite: suiteFor(CipherSuite.Aes128GcmSha256),
-              credential: 0,
+              credential: Result.succeed(0),
               serverName: Option.none(),
               pskDheKe: false,
+              psk: Option.none(),
             }),
           );
         } else if (mutual.length > 0) {
@@ -241,8 +257,10 @@ it.effect("accepts a retried ClientHello that changes only what RFC 8446 §4.1.2
           shares: [[X25519, key]],
           extra: [padding(paddingSecond), ...pskExtras(change, age, true)],
         });
+        const expectedPsk =
+          change === "narrowed" ? Option.some(keptOffer(second, age)) : Option.none<PskOffer>();
         expect(parseSecondHello(retryOpening(first), second, identity)).toEqual(
-          readyFields(key, change !== "none"),
+          readyFields(key, change !== "none", expectedPsk),
         );
       }),
   ),
@@ -257,9 +275,10 @@ it("keeps the credential chosen from the first ClientHello", () => {
       protocol: h3,
       transportParameters: Uint8Array.of(7),
       suite: suiteFor(CipherSuite.Aes128GcmSha256),
-      credential: 1,
+      credential: Result.succeed(1),
       serverName: Option.none(),
       pskDheKe: false,
+      psk: Option.none(),
     }),
   );
 });

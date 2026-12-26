@@ -2,7 +2,11 @@ import { Effect, Option, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
-import type { ServerCredential } from "../identity/server-identity";
+import {
+  credentialAt,
+  type ServerCredential,
+  type SigningIdentity,
+} from "../identity/server-identity";
 import {
   type CipherSuite,
   ExtensionType,
@@ -15,7 +19,12 @@ import { extension, join, message, snapshot, u16, vector } from "../wire/writer"
 import type { NamedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
 import type { KeySchedule, TrafficSecrets } from "./schedule";
-import { type SessionTickets, type TicketIssuer, ticketIssuer } from "./session-ticket";
+import {
+  type Resumption,
+  type SessionTickets,
+  type TicketIssuer,
+  ticketIssuer,
+} from "./session-ticket";
 
 /**
  * The server's reply to a ClientHello.
@@ -40,6 +49,8 @@ export interface ServerFlight {
   readonly handshakeSecrets: Redacted.Redacted<TrafficSecrets>;
   /** Protects 1-RTT packets the server sends. */
   readonly serverApplicationSecret: Redacted.Redacted<Uint8Array>;
+  /** Whether the client's PSK was accepted, so this flight carries no certificate (RFC 8446 §4.4.2). */
+  readonly resumed: boolean;
 }
 
 /** What the server keeps until the client's Finished arrives. */
@@ -96,7 +107,8 @@ const HELLO_RETRY_REQUEST_RANDOM = Result.getOrThrow(
 const encodeServerHello = (
   random: Uint8Array,
   suite: CipherSuite,
-  ...keyShare: readonly Uint8Array[]
+  keyShare: readonly Uint8Array[],
+  selectedIdentity: Option.Option<number>,
 ) => {
   const emptySessionId = vector(1);
   return message(
@@ -110,6 +122,10 @@ const encodeServerHello = (
       2,
       extension(ExtensionType.SupportedVersions, u16(TLS_1_3)),
       extension(ExtensionType.KeyShare, ...keyShare),
+      ...Option.match(selectedIdentity, {
+        onNone: () => [],
+        onSome: (index) => [extension(ExtensionType.PreSharedKey, u16(index))],
+      }),
     ),
   );
 };
@@ -122,13 +138,33 @@ const encodeServerHello = (
  * Retry, so this echoes an empty session ID and sends no cookie.
  */
 export const helloRetryRequest = (group: NamedGroup, suite: CipherSuite) =>
-  encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, suite, u16(group.id));
+  encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, suite, [u16(group.id)], Option.none());
 
-const serverHello = (group: NamedGroup, suite: CipherSuite, publicKey: Uint8Array) =>
+const serverHello = (
+  group: NamedGroup,
+  suite: CipherSuite,
+  publicKey: Uint8Array,
+  selectedIdentity: Option.Option<number>,
+) =>
   Effect.map(
     SecureRandom.SecureRandom.use((source) => source.randomBytes(32)),
-    (random) => encodeServerHello(random, suite, u16(group.id), vector(2, publicKey)),
+    (random) =>
+      encodeServerHello(random, suite, [u16(group.id), vector(2, publicKey)], selectedIdentity),
   );
+
+/** Sends EncryptedExtensions and the server Finished, which end a resumed handshake (RFC 8446 §4.4). */
+const finish = Effect.fnUntraced(function* (
+  schedule: KeySchedule,
+  serverSecret: Uint8Array,
+  hellos: Uint8Array,
+  extensions: Uint8Array,
+) {
+  const verifyData = yield* schedule.serverFinished(
+    serverSecret,
+    yield* schedule.hash(hellos, extensions),
+  );
+  return join(extensions, message(HandshakeType.Finished, verifyData));
+});
 
 /** Signs and authenticates everything sent so far, and returns the whole Handshake flight. */
 const authenticate = Effect.fnUntraced(function* (
@@ -140,12 +176,7 @@ const authenticate = Effect.fnUntraced(function* (
 ) {
   const unsigned = join(extensions, credential.certificate);
   const proof = yield* credential.certificateVerify(yield* schedule.hash(hellos, unsigned));
-  const signed = join(unsigned, proof);
-  const verifyData = yield* schedule.serverFinished(
-    serverSecret,
-    yield* schedule.hash(hellos, signed),
-  );
-  return join(signed, message(HandshakeType.Finished, verifyData));
+  return yield* finish(schedule, serverSecret, hellos, join(unsigned, proof));
 });
 
 /**
@@ -156,34 +187,67 @@ const ticketsToIssue = (offer: ReadyFields, tickets: Option.Option<SessionTicket
   offer.pskDheKe ? tickets : Option.none();
 
 /**
+ * The hostname EncryptedExtensions acknowledges.
+ *
+ * RFC 6066 §3 says a server resuming a session must not include server_name, and RFC 8446 §4.2.11
+ * gives TLS 1.3 no reason to: the client names its host again in the resumption ClientHello.
+ */
+const acknowledgedName = (offer: ReadyFields, resumption: Option.Option<Resumption>) =>
+  Option.match(resumption, {
+    onNone: () => offer.serverName,
+    onSome: () => Option.none(),
+  });
+
+/**
  * Builds the server's flight for a ClientHello that needs no retry, and the check of its answer.
  *
  * @param transcript - The handshake messages before the ServerHello: the ClientHello, or the
  * messages that replace it after a HelloRetryRequest (RFC 8446 §4.4.1).
  * @param tickets - The caller's ticket configuration, which the flight keeps only when it will
  * issue tickets.
+ * @param resumption - The PSK this flight resumes, which replaces the certificate it would sign with.
  */
 export const buildFlight = Effect.fnUntraced(function* (
-  credential: ServerCredential,
+  identity: SigningIdentity,
   transportParameters: Uint8Array,
   offer: ReadyFields,
   transcript: Uint8Array,
   tickets: Option.Option<SessionTickets>,
+  resumption: Option.Option<Resumption>,
 ) {
   const schedule = offer.suite.schedule;
-  const extensions = encryptedExtensions(offer.protocol, transportParameters, offer.serverName);
+  const extensions = encryptedExtensions(
+    offer.protocol,
+    transportParameters,
+    acknowledgedName(offer, resumption),
+  );
   const { publicKey, shared } = yield* agreeOnSecret(offer.share);
-  const initial = yield* serverHello(offer.share.group, offer.suite.code, publicKey);
+  const initial = yield* serverHello(
+    offer.share.group,
+    offer.suite.code,
+    publicKey,
+    Option.map(resumption, ({ selectedIdentity }) => selectedIdentity),
+  );
 
   const hellos = join(transcript, initial);
-  const keys = yield* schedule.handshakeKeys(shared, yield* schedule.hash(hellos));
-  const handshake = yield* authenticate(
-    credential,
-    schedule,
-    keys.handshake.server,
-    hellos,
-    extensions,
+  const keys = yield* schedule.handshakeKeys(
+    shared,
+    yield* schedule.hash(hellos),
+    Option.map(resumption, ({ psk }) => psk),
   );
+  const handshake = yield* Option.match(resumption, {
+    onNone: () =>
+      Effect.flatMap(Effect.fromResult(offer.credential), (index) =>
+        authenticate(
+          credentialAt(identity, index),
+          schedule,
+          keys.handshake.server,
+          hellos,
+          extensions,
+        ),
+      ),
+    onSome: () => finish(schedule, keys.handshake.server, hellos, extensions),
+  });
   const transcriptHash = yield* schedule.hash(hellos, handshake);
   const application = yield* keys.application(transcriptHash);
 
@@ -195,19 +259,23 @@ export const buildFlight = Effect.fnUntraced(function* (
     peerTransportParameters: snapshot(offer.transportParameters),
     handshakeSecrets: Redacted.make(keys.handshake),
     serverApplicationSecret: Redacted.make(application.server),
+    resumed: Option.isSome(resumption),
   };
   const pending: PendingFinished = {
     verify: yield* schedule.clientVerifier(keys.handshake.client, transcriptHash),
     verifyDataLength: schedule.digestLength,
     clientApplicationSecret: Redacted.make(application.client),
     issueTickets: Option.map(ticketsToIssue(offer, tickets), (config) =>
-      ticketIssuer(config, {
-        suite: offer.suite,
-        protocol: offer.protocol,
-        serverName: offer.serverName,
-        masterSecret: keys.resumptionMasterSecret,
-        transcript: join(hellos, handshake),
-      }),
+      ticketIssuer(
+        config,
+        {
+          suite: offer.suite,
+          serverName: offer.serverName,
+          masterSecret: keys.resumptionMasterSecret,
+          transcript: join(hellos, handshake),
+        },
+        resumption,
+      ),
     ),
   };
   return { flight, pending };

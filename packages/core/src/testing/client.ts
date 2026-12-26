@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { KeyAgreement } from "effect/crypto";
 import type { CipherSuite } from "../wire/codes";
 import { suiteFor } from "../handshake/schedule";
@@ -115,6 +115,7 @@ export const clientProof = Effect.fnUntraced(function* (
   const keys = yield* schedule.handshakeKeys(
     shared,
     yield* schedule.hash(...before, flight.initial),
+    Option.none(),
   );
   const throughHandshake = yield* schedule.hash(...before, flight.initial, flight.handshake);
   return {

@@ -1,7 +1,8 @@
-import { Array as Arr, Clock, Effect, Option, Redacted } from "effect";
+import { Array as Arr, Clock, Effect, Option, Redacted, Result } from "effect";
 import { Aead, type CryptoError, Digest, Mac, SecureRandom } from "effect/crypto";
-import { InvalidSessionTickets } from "../errors";
-import { type CipherSuite, HandshakeType } from "../wire/codes";
+import { InvalidSessionTickets, malformed } from "../errors";
+import { HandshakeType } from "../wire/codes";
+import { TlsReader } from "../wire/reader";
 import { join, message, u16, u32, vector } from "../wire/writer";
 import type { SuiteSchedule } from "./schedule";
 
@@ -17,26 +18,52 @@ const MAX_COUNT = 8;
 /** The format version the sealed state starts with, which the seal also authenticates. */
 const VERSION = Uint8Array.of(1);
 
+/** Bytes in the GCM tag, which `Aead` appends to every ciphertext. */
+const TAG_LENGTH = 16;
+
+/** The bytes a seal adds around the state: the AES-GCM nonce and its tag. */
+const SEAL_OVERHEAD = Aead.aes256Gcm.nonceLength + TAG_LENGTH;
+
+/** The shortest state the seal can carry: the version, the suite, a SHA-256 PSK, both times and no hostname. */
+const MIN_STATE_LENGTH = 1 + 2 + (1 + 32) + 4 + 8 + 8 + 4 + 1;
+
+/** The longest state the seal can carry: a SHA-384 PSK and a 253-byte hostname (RFC 6066 §3). */
+const MAX_STATE_LENGTH = 1 + 2 + (1 + 48) + 4 + 8 + 8 + 4 + (1 + 253);
+
 /** One ticket's state, sealed under the caller's keys. */
-interface TicketState {
-  /** The suite the handshake negotiated, whose hash a resumed handshake must share (RFC 8446 §4.6.1). */
-  readonly suite: CipherSuite;
+export interface TicketState {
+  /** The suite the handshake negotiated, which a resumed handshake must share (RFC 8446 §4.6.1). */
+  readonly suite: number;
   /** The PSK that a client holding this ticket resumes with (RFC 8446 §4.6.1). */
   readonly psk: Uint8Array;
   /** The value that obscures the ticket's age (RFC 8446 §4.6.1). */
   readonly ageAdd: number;
   /** When the server issued the ticket, in milliseconds since the Unix epoch. */
   readonly issuedAtMillis: number;
+  /** When the full handshake behind this ticket completed, in milliseconds since the Unix epoch. */
+  readonly establishedAtMillis: number;
   /** How long the ticket stays valid, in seconds (RFC 8446 §4.6.1). */
   readonly lifetimeSeconds: number;
-  /** The negotiated ALPN protocol. */
-  readonly protocol: Uint8Array;
-  /** The hostname the credential serves, when the configuration is named. */
+  /** The hostname the credential served, which a resumed handshake must share (RFC 6066 §3). */
   readonly serverName: Option.Option<string>;
 }
 
 /**
- * What a caller chooses about the tickets a server issues.
+ * The state of the ticket a resumed handshake continues from, once its binder verified.
+ *
+ * It lives no longer than the flight it is used to build, so the PSK it carries is not kept.
+ */
+export interface Resumption {
+  /** The PSK that seeds the resumed handshake's early secret (RFC 8446 §7.1). */
+  readonly psk: Uint8Array;
+  /** The position in the client's identities list that ServerHello selects (RFC 8446 §4.2.11). */
+  readonly selectedIdentity: number;
+  /** When the full handshake this PSK descends from completed, which caps the tickets it issues. */
+  readonly establishedAtMillis: number;
+}
+
+/**
+ * What a caller chooses about the tickets a server issues and accepts.
  *
  * The server keeps no ticket state: each ticket carries its own state, sealed with the caller's
  * keys. A key set is safe to share only between servers with the same identity and the same policy.
@@ -85,8 +112,6 @@ export interface SessionTickets {
 export interface TicketContext {
   /** The negotiated suite, whose hash sets the length of the ticket's PSK. */
   readonly suite: SuiteSchedule;
-  /** The negotiated ALPN protocol. */
-  readonly protocol: Uint8Array;
   /** The hostname the credential serves, when the configuration is named. */
   readonly serverName: Option.Option<string>;
   /** Derives resumption_master_secret from the transcript hash through the client Finished (RFC 8446 §7.1). */
@@ -108,6 +133,13 @@ type TicketCrypto = Digest.Digest | Mac.Mac | Aead.Aead | SecureRandom.SecureRan
 export type TicketIssuer = (
   clientFinished: Uint8Array,
 ) => Effect.Effect<readonly Uint8Array[], CryptoError.CryptoError, TicketCrypto>;
+
+/** The times one ticket records. */
+interface TicketTimes {
+  readonly issuedAtMillis: number;
+  readonly establishedAtMillis: number;
+  readonly lifetimeSeconds: number;
+}
 
 const invalid = (reason: string) =>
   new InvalidSessionTickets({ message: `Cannot issue session tickets: ${reason}` });
@@ -132,8 +164,8 @@ const encodeState = ({
   psk,
   ageAdd,
   issuedAtMillis,
+  establishedAtMillis,
   lifetimeSeconds,
-  protocol,
   serverName,
 }: TicketState) =>
   join(
@@ -142,10 +174,62 @@ const encodeState = ({
     vector(1, psk),
     u32(ageAdd),
     u64(issuedAtMillis),
+    u64(establishedAtMillis),
     u32(lifetimeSeconds),
-    vector(1, protocol),
     optionalName(serverName),
   );
+
+/** Milliseconds since the Unix epoch, from an eight-byte big-endian value. */
+const readMillis = (cursor: TlsReader) =>
+  Result.map(cursor.readBytes(8), (bytes) => bytes.reduce((value, byte) => value * 256 + byte, 0));
+
+/** Reads the hostname the state records, where a zero length records none. */
+const readOptionalName = (cursor: TlsReader) =>
+  Result.map(cursor.readField(1), ({ bytes }) =>
+    bytes.length === 0 ? Option.none<string>() : Option.some(new TextDecoder().decode(bytes)),
+  );
+
+/** Reads the state a ticket seals, which a version or a field this server did not write fails. */
+const readState = (plaintext: Uint8Array) =>
+  Result.gen(function* () {
+    const cursor = new TlsReader({ bytes: plaintext, offset: 0 });
+    const version = yield* cursor.readUint(1);
+    if (version !== VERSION[0]) {
+      return yield* malformed(`Unknown ticket format version ${version}.`);
+    }
+    const suite = yield* cursor.readUint(2);
+    const psk = yield* cursor.readField(1, 1);
+    const ageAdd = yield* cursor.readUint32();
+    const issuedAtMillis = yield* readMillis(cursor);
+    const establishedAtMillis = yield* readMillis(cursor);
+    const lifetimeSeconds = yield* cursor.readUint32();
+    const serverName = yield* readOptionalName(cursor);
+    yield* cursor.end();
+    return {
+      suite,
+      psk: psk.bytes,
+      ageAdd,
+      issuedAtMillis,
+      establishedAtMillis,
+      lifetimeSeconds,
+      serverName,
+    };
+  });
+
+/** The state a sealed plaintext holds, or none when it is not one this server wrote. */
+const stateOf = (plaintext: Uint8Array): Option.Option<TicketState> =>
+  Result.match(readState(plaintext), {
+    onFailure: () => Option.none(),
+    onSuccess: Option.some,
+  });
+
+/**
+ * Whether an identity is a length this server's seal produces.
+ *
+ * It keeps a ticket from another server, or one from a retired format, away from the cipher.
+ */
+export const isTicketLength = (length: number) =>
+  length >= SEAL_OVERHEAD + MIN_STATE_LENGTH && length <= SEAL_OVERHEAD + MAX_STATE_LENGTH;
 
 /** Encodes one NewSessionTicket, with no extensions, so it offers no early data (RFC 8446 §4.6.1). */
 const newSessionTicket = (
@@ -210,11 +294,60 @@ export const makeSessionTickets = Effect.fn("Tls.makeSessionTickets")(function* 
   return tickets;
 });
 
+/** The plaintext the first configured key opens the identity to, or none when no key opens it. */
+const openWithAnyKey = Effect.fnUntraced(function* (
+  keys: Arr.NonEmptyArray<Aead.Key<Aead.AesGcm>>,
+  identity: Uint8Array,
+) {
+  const aead = yield* Aead.Aead;
+  const nonce = identity.subarray(0, Aead.aes256Gcm.nonceLength);
+  const ciphertext = identity.subarray(Aead.aes256Gcm.nonceLength);
+  for (const key of keys) {
+    const opened = yield* aead.decrypt(key, ciphertext, { nonce, aad: VERSION }).pipe(
+      Effect.asSome,
+      Effect.catchReason("CryptoError", "DecryptionFailed", () => Effect.succeedNone),
+    );
+    if (Option.isSome(opened)) return opened;
+  }
+  return Option.none<Uint8Array>();
+});
+
+/**
+ * Opens one identity under the configured keys, and reads the state it seals (RFC 8446 §4.6.1).
+ *
+ * `None` means this server did not seal this identity, or sealed something it cannot read. Another
+ * server's ticket, a retired key, a changed byte and a state from a format this server no longer
+ * writes all land here, so a caller ignores the identity rather than reporting a defect.
+ */
+export const openTicket = Effect.fnUntraced(function* (
+  tickets: SessionTickets,
+  identity: Uint8Array,
+) {
+  if (!isTicketLength(identity.length)) return Option.none<TicketState>();
+  const plaintext = yield* openWithAnyKey(tickets[SessionTicketsId].keys, identity);
+  return Option.flatMap(plaintext, stateOf);
+});
+
+/**
+ * The lifetime a new ticket may carry: the caller's, cut short so that no ticket outlives seven days
+ * from the handshake that first derived its keying material (RFC 8446 §4.6.1).
+ *
+ * Zero means nothing is left of those seven days, so the connection issues none.
+ */
+const ticketLifetime = (configured: number, establishedAtMillis: number, issuedAtMillis: number) =>
+  Math.max(
+    0,
+    Math.min(
+      configured,
+      Math.floor((establishedAtMillis + MAX_LIFETIME_SECONDS * 1000 - issuedAtMillis) / 1000),
+    ),
+  );
+
 /** Issues one ticket, with `nonce` as the ticket_nonce RFC 8446 §4.6.1 asks to be distinct. */
 const issueTicket = Effect.fnUntraced(function* (
-  { keys, lifetimeSeconds }: SessionTicketsConfig,
-  { suite, protocol, serverName }: TicketContext,
-  issuedAtMillis: number,
+  { keys }: SessionTicketsConfig,
+  { suite, serverName }: TicketContext,
+  times: TicketTimes,
   resumptionMasterSecret: Uint8Array,
   nonce: Uint8Array,
 ) {
@@ -223,12 +356,10 @@ const issueTicket = Effect.fnUntraced(function* (
     suite: suite.code,
     psk: yield* suite.schedule.resumptionPsk(resumptionMasterSecret, nonce),
     ageAdd,
-    issuedAtMillis,
-    lifetimeSeconds,
-    protocol,
+    ...times,
     serverName,
   };
-  return newSessionTicket(lifetimeSeconds, ageAdd, nonce, yield* seal(keys[0], state));
+  return newSessionTicket(times.lifetimeSeconds, ageAdd, nonce, yield* seal(keys[0], state));
 });
 
 /**
@@ -236,17 +367,32 @@ const issueTicket = Effect.fnUntraced(function* (
  *
  * The ticket_nonce is the ticket's position in the flight, which keeps it distinct across the
  * connection (RFC 8446 §4.6.1). The issue time is one reading of the clock, so every ticket of a
- * flight carries the same age.
+ * flight carries the same age. A resumed connection dates its keying material from the full
+ * handshake it descends from, which caps how long resumption may extend it.
  */
-export const ticketIssuer = (tickets: SessionTickets, context: TicketContext): TicketIssuer => {
+export const ticketIssuer = (
+  tickets: SessionTickets,
+  context: TicketContext,
+  resumption: Option.Option<Resumption>,
+): TicketIssuer => {
   const config = tickets[SessionTicketsId];
   return Effect.fnUntraced(function* (clientFinished: Uint8Array) {
     const issuedAtMillis = Math.floor(yield* Clock.currentTimeMillis);
+    const establishedAtMillis = Option.match(resumption, {
+      onNone: () => issuedAtMillis,
+      onSome: (resumed) => resumed.establishedAtMillis,
+    });
+    const times: TicketTimes = {
+      issuedAtMillis,
+      establishedAtMillis,
+      lifetimeSeconds: ticketLifetime(config.lifetimeSeconds, establishedAtMillis, issuedAtMillis),
+    };
+    if (times.lifetimeSeconds === 0) return [];
     const secret = yield* context.masterSecret(
       yield* context.suite.schedule.hash(context.transcript, clientFinished),
     );
     return yield* Effect.forEach(Arr.range(0, config.count - 1), (index) =>
-      issueTicket(config, context, issuedAtMillis, secret, Uint8Array.of(index)),
+      issueTicket(config, context, times, secret, Uint8Array.of(index)),
     );
   });
 };
