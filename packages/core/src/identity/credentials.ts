@@ -12,7 +12,7 @@ import {
 } from "@peculiar/asn1-x509";
 import { Bytes, Effect, Result } from "effect";
 import { KeyFormat, Signature } from "effect/crypto";
-import { InvalidServerIdentity } from "./errors";
+import { InvalidServerIdentity } from "../errors";
 import type { ServerKeyAlgorithm } from "./signature-scheme";
 
 const invalid = (message: string) => new InvalidServerIdentity({ message });

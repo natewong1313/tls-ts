@@ -13,7 +13,7 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { handshakeKeys, hash, serverFinished } from "./schedule";
+import { handshakeKeys, hash, serverFinished } from "./handshake/schedule";
 import { ed25519Credentials } from "./testing/credentials";
 import {
   type ClientHelloFields,

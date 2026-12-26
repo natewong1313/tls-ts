@@ -1,6 +1,7 @@
 import { Result } from "effect";
-import { Alert, illegal, refuse } from "./errors";
-import { ExtensionType, type Field, HandshakeType, readMessage, TlsReader } from "./wire";
+import { Alert, illegal, refuse } from "../errors";
+import { ExtensionType, HandshakeType } from "../wire/codes";
+import { type Field, readMessage, TlsReader } from "../wire/reader";
 
 /** The extensions of a ClientHello by type, in the order the message holds them. */
 export type Extensions = ReadonlyMap<number, Field>;

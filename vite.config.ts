@@ -40,6 +40,7 @@ export default defineConfig({
       "effecttsgo/unstable-api-usage": "off",
       // The repo rules in `dev-tooling/oxlint/plugin.ts`.
       "tls/get-or-throw-needs-comment": "error",
+      "tls/import-direction": "error",
       "tls/jsdoc-shape": "error",
       "tls/no-comments-in-blocks": "error",
       "tls/schema-type-alongside-value": "error",

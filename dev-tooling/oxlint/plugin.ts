@@ -86,6 +86,83 @@ const testingIsTestOnly = defineRule({
 });
 
 /**
+ * The folders under `packages/core/src` whose modules may import only from below them.
+ *
+ * Every layer may also import `errors.ts`, which each of them raises from, and its own modules.
+ */
+const LAYER_IMPORTS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["wire", []],
+  ["identity", ["wire"]],
+  ["handshake", ["identity", "wire"]],
+]);
+
+/** A file inside `packages/core/src`, whose folders `LAYER_IMPORTS` orders. */
+const CORE_SOURCE = /(?:^|\/)packages\/core\/src\//u;
+
+/** The path of a file from `packages/core/src`, when the file is inside it. */
+const corePath = (filename: string) => {
+  const path = filename.replaceAll("\\", "/");
+  const match = CORE_SOURCE.exec(path);
+  return match === null ? undefined : path.slice(match.index + match[0].length);
+};
+
+/** The path from `packages/core/src` that a relative import names. */
+const importedPath = (directory: readonly string[], source: string) => {
+  const path = [...directory];
+  for (const segment of source.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment !== "..") {
+      path.push(segment);
+      continue;
+    }
+    if (path.length === 0) return undefined;
+    path.pop();
+  }
+  return path;
+};
+
+const importDirection = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "`wire/`, `identity/` and `handshake/` import only from below them.",
+    },
+    messages: {
+      direction:
+        "`{{layer}}/` may import only {{reachable}}, but this reaches `{{target}}`. The layers point one way: `wire/` holds bytes, `identity/` holds keys, `handshake/` speaks the protocol, and `connection.ts` drives all three.",
+    },
+  },
+  create: (context) => {
+    if (TEST_FILE.test(context.filename)) return {};
+    const path = corePath(context.filename);
+    if (path === undefined) return {};
+    const directory = path.split("/").slice(0, -1);
+    const layer = directory.at(0);
+    if (layer === undefined) return {};
+    const below = LAYER_IMPORTS.get(layer);
+    if (below === undefined) return {};
+    const reachable = [
+      ...below.map((name) => `\`${name}/\``),
+      "`errors.ts`",
+      "its own modules",
+    ].join(", ");
+    return onModuleSource((node, source) => {
+      if (!source.startsWith(".")) return;
+      const target = importedPath(directory, source);
+      if (target === undefined || target.length === 0) return;
+      const [targetLayer] = target;
+      if (targetLayer === layer || below.includes(targetLayer)) return;
+      if (target.length === 1 && targetLayer === "errors") return;
+      context.report({
+        node,
+        messageId: "direction",
+        data: { layer, reachable, target: targetLayer },
+      });
+    });
+  },
+});
+
+/**
  * Requires a reason beside each `Option.getOrThrow`.
  *
  * Tests are exempt: a test builds the value it unwraps, and a `None` there should fail the test.
@@ -289,6 +366,7 @@ export default definePlugin({
   meta: { name: "tls" },
   rules: {
     "get-or-throw-needs-comment": getOrThrowNeedsComment,
+    "import-direction": importDirection,
     "jsdoc-shape": jsdocShape,
     "no-comments-in-blocks": noCommentsInBlocks,
     "schema-type-alongside-value": schemaTypeAlongsideValue,

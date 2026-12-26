@@ -1,10 +1,10 @@
 import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Result } from "effect";
 import { expect } from "vite-plus/test";
-import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
+import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
-import { encode, fields, h2, h3, list, standard, word } from "./testing/client-hello";
+import { encode, fields, h2, h3, list, standard, word } from "../testing/client-hello";
 
 const parse = (input: Uint8Array) =>
   parseOpening(input, { protocols: [h3], signatureScheme: 0x807 });

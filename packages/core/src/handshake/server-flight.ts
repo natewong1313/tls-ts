@@ -1,8 +1,17 @@
 import { Effect, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
-import { snapshot } from "./bytes";
-import { Alert, alert } from "./errors";
+import { Alert, alert } from "../errors";
+import type { SigningIdentity } from "../identity/server-identity";
+import {
+  ExtensionType,
+  HandshakeType,
+  LEGACY_VERSION,
+  NULL_COMPRESSION,
+  TLS_1_3,
+  TLS_AES_128_GCM_SHA256,
+} from "../wire/codes";
+import { extension, join, message, snapshot, u16, vector } from "../wire/writer";
 import type { NamedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
 import {
@@ -12,20 +21,6 @@ import {
   serverFinished,
   type TrafficSecrets,
 } from "./schedule";
-import type { SigningIdentity } from "./server-identity";
-import {
-  ExtensionType,
-  extension,
-  HandshakeType,
-  join,
-  LEGACY_VERSION,
-  message,
-  NULL_COMPRESSION,
-  TLS_1_3,
-  TLS_AES_128_GCM_SHA256,
-  u16,
-  vector,
-} from "./wire";
 
 /**
  * The server's reply to a ClientHello.

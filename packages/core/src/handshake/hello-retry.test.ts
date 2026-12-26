@@ -1,7 +1,7 @@
 import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Option, Result } from "effect";
 import { expect } from "vite-plus/test";
-import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
+import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseSecondHello } from "./hello-retry";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
 import { parseOpening, type RetryFields } from "./negotiation";
@@ -14,7 +14,7 @@ import {
   type KeyShare,
   list,
   standard,
-} from "./testing/client-hello";
+} from "../testing/client-hello";
 
 const X25519 = 29;
 const P256 = 23;
