@@ -74,9 +74,15 @@ const hello = (
 ) => clientHello({ ...CLIENT_HELLO, groups, shares, session });
 
 type Event = NativeEvent | EffectEvent;
-type InitialView = Extract<Event, { _tag: "Initial" }>;
-type ServerFlightView = Extract<Event, { _tag: "ServerFlight" }>;
-type CompleteView = Extract<Event, { _tag: "Complete" }>;
+type ServerFlightView = Extract<Event, { handshake: unknown }>;
+type CompleteView = Extract<Event, { clientApplicationSecret: unknown }>;
+type InitialView = Exclude<Event, ServerFlightView | CompleteView>;
+
+/** Names an event by its fields, because native events carry no tag. */
+const kindOf = (event: Event) => {
+  if ("handshake" in event) return "ServerFlight";
+  return "clientApplicationSecret" in event ? "Complete" : "Initial";
+};
 
 /** One SDK's handshake, driven the same way by the shared scenario. */
 interface Session {
@@ -183,23 +189,23 @@ const FLOWS: readonly Flow[] = [
 
 const firstInitial = (events: readonly Event[]): InitialView => {
   const event = events[0];
-  if (event?._tag !== "Initial") {
-    throw new TypeError(`Expected an Initial event first, got ${event?._tag ?? "none"}.`);
+  if (event === undefined || "handshake" in event || "clientApplicationSecret" in event) {
+    throw new TypeError("Expected an Initial event first.");
   }
   return event;
 };
 
 const lastFlight = (events: readonly Event[]): ServerFlightView => {
   const event = events.at(-1);
-  if (event?._tag !== "ServerFlight") {
-    throw new TypeError(`Expected a ServerFlight event last, got ${event?._tag ?? "none"}.`);
+  if (event === undefined || !("handshake" in event)) {
+    throw new TypeError("Expected a ServerFlight event last.");
   }
   return event;
 };
 
 const onlyComplete = (events: readonly Event[]): CompleteView => {
   const event = events[0];
-  if (events.length !== 1 || event?._tag !== "Complete") {
+  if (events.length !== 1 || !("clientApplicationSecret" in event)) {
     throw new TypeError(`Expected one Complete event, got ${events.length}.`);
   }
   return event;
@@ -220,21 +226,18 @@ const transcriptBefore = (
 
 /** The fields a handshake failure exposes to a caller, whichever SDK raised it. */
 interface Failure {
-  readonly tag: string;
+  readonly name: string;
   readonly description: Option.Option<number>;
   readonly message: string;
 }
 
 const failureOf = (error: unknown): Failure => {
   if (!(error instanceof Error)) throw new TypeError("A handshake failure is an Error.");
-  if (!("_tag" in error) || typeof error._tag !== "string") {
-    throw new TypeError("A handshake failure has a _tag.");
-  }
   const description =
     "description" in error && typeof error.description === "number"
       ? Option.some(error.description)
       : Option.none();
-  return { tag: error._tag, description, message: error.message };
+  return { name: error.name, description, message: error.message };
 };
 
 const raised = async (read: () => Promise<void>): Promise<unknown> => {
@@ -275,8 +278,8 @@ const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
   await session.read(first);
   if (flow.retry) await session.read(second);
   const events = await session.output();
-  const tags = events.map((event) => event._tag);
-  expect(tags).toEqual(flow.retry ? ["Initial", "ServerFlight"] : ["ServerFlight"]);
+  const kinds = events.map(kindOf);
+  expect(kinds).toEqual(flow.retry ? ["Initial", "ServerFlight"] : ["ServerFlight"]);
   const retry = flow.retry ? Option.some(firstInitial(events)) : Option.none<InitialView>();
   const flight = lastFlight(events);
   expect(flight.protocol).toEqual(h3);
@@ -294,14 +297,14 @@ const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
   expect(await session.output()).toEqual([]);
   const replay = await failure(() => session.read(proof.finished));
   expect(replay).toEqual({
-    tag: "TlsAlert",
+    name: "TlsAlert",
     description: Option.some(10),
     message: "The handshake is already complete.",
   });
   expect(await session.output()).toEqual([]);
   return {
-    tags,
-    retry,
+    kinds,
+    retryMessage: Option.map(retry, (event) => event.initial),
     protocol: flight.protocol,
     peer: flight.peerTransportParameters,
     initialLength: flight.initial.length,
@@ -334,7 +337,7 @@ it("reports the same TlsAlert, and stays failed, in both SDKs", async () => {
   expect(native.first).not.toBeInstanceOf(EffectTlsAlert);
   expect(failureOf(native.first)).toEqual(failureOf(effect.first));
   expect(failureOf(native.again)).toEqual({
-    tag: "TlsAlert",
+    name: "TlsAlert",
     description: Option.some(10),
     message: "The handshake has already failed.",
   });
@@ -349,7 +352,7 @@ it("reports the same IllegalParameter for a retried ClientHello with no share", 
   const drive = async (sdk: Sdk) => {
     const session = await sdk.connect(SERVER_PARAMETERS.slice());
     await session.read(hello([P256, X25519], []));
-    expect((await session.output()).map((event) => event._tag)).toEqual(["Initial"]);
+    expect((await session.output()).map(kindOf)).toEqual(["Initial"]);
     const first = await raised(() => session.read(second));
     const again = await raised(() => session.read(second));
     return { first, again, pending: (await session.output()).length };
@@ -358,7 +361,7 @@ it("reports the same IllegalParameter for a retried ClientHello with no share", 
   const effect = await drive(effectSdk(setup));
   expect(instance(native.first, TlsAlert, "TlsAlert").description).toBe(47);
   expect(failureOf(native.first)).toEqual({
-    tag: "TlsAlert",
+    name: "TlsAlert",
     description: Option.some(47),
     message: "A retried ClientHello must offer exactly one key share.",
   });
@@ -383,7 +386,7 @@ it("reports the same QUIC protocol violation in both SDKs", async () => {
   expect(violation.message).toBe("QUIC requires an empty legacy_session_id.");
   expect(native.error).not.toBeInstanceOf(EffectQuicProtocolViolation);
   expect(failureOf(native.error)).toEqual({
-    tag: "QuicProtocolViolation",
+    name: "QuicProtocolViolation",
     description: Option.none(),
     message: "QUIC requires an empty legacy_session_id.",
   });
