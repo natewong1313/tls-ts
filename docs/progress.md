@@ -15,6 +15,16 @@ complete QUIC CRYPTO messages, including a HelloRetryRequest when the client omi
 | [Finished](../src/gate.ts)                                                  | Sends server Finished. The first client Finished attempt consumes the verifier. Only successful verification releases the client application secret.                                            | Deliver exactly one reassembled Handshake-level Finished and close on failure.                       |
 | Resumption and early data                                                   | Checks PSK position and modes, compares identities on retry and continues with a full handshake when possible.                                                                                  | No ticket issuance, PSK selection, binder verification or 0-RTT acceptance.                          |
 
+### Cipher suite requirements on Node and Workers
+
+TLS uses the suite hash for the transcript, HKDF and Finished. The caller protects packets
+(RFC 9001 §3), so it should enable only the suites it can use. The handshake needs no packet cipher.
+
+`TLS_CHACHA20_POLY1305_SHA256` (0x1303) can reuse the [SHA-256 schedule](../packages/core/src/handshake/schedule.ts)
+of AES-128-GCM (RFC 8446 Appendix B.4). Local tests with an aioquic client exercised that schedule
+on Node 22.23.2 and workerd 2026-12-23 with all three signing algorithms, with and without a retry.
+Negotiating 0x1303 remains untested until the suite is enabled.
+
 ## QUIC integration
 
 | Area       | Supported today                                                                                                                                    | Remaining work in the transport                                                                                    |
