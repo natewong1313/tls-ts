@@ -19,7 +19,7 @@ const connection = createServerConnection(identity, serverTransportParameters);
 await connection.read(clientHello);
 const flightEvents = connection.output();
 const [flight] = flightEvents;
-if (flightEvents.length !== 1 || flight._tag !== "ServerFlight")
+if (flightEvents.length !== 1 || !("handshake" in flight))
   throw new Error("Expected one ServerFlight event.");
 
 /** The example stands in for the client, so it builds the Finished the client would send. */
@@ -32,7 +32,7 @@ const finished = await clientFinished(flight.handshakeSecrets.value().client, {
 await connection.read(finished);
 const completeEvents = connection.output();
 const [complete] = completeEvents;
-if (completeEvents.length !== 1 || complete._tag !== "Complete")
+if (completeEvents.length !== 1 || !("clientApplicationSecret" in complete))
   throw new Error("Expected one Complete event.");
 
 for (const line of describeFlight({
