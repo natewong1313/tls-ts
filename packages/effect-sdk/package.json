@@ -1,0 +1,19 @@
+{
+  "name": "@natewong1313/tls-ts-effect-sdk",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Effect API of tls-ts, shared by the published package and the native SDK.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@natewong1313/tls-ts-core": "workspace:*",
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "@effect/vitest": "^4.2.1",
+    "vite-plus": "catalog:"
+  }
+}

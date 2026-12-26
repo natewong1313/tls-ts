@@ -61,14 +61,11 @@ export default defineConfig({
   /**
    * The published package is `dist/`, built by `vp pack` (tsdown) into `npm run build`.
    *
-   * Source imports without file extensions, which Node cannot resolve, so the build is what makes the
-   * package importable at all. `deps.neverBundle` keeps `effect` and both `@peculiar` packages
-   * external: a bundled `effect` would give the consumer a second `Layer` and `Service` identity.
-   * `platform: "neutral"` because the handshake uses Web APIs only, so the same build serves Node
-   * and Workers.
+   * Bundle private workspace packages, leaving Effect external so callers share service identity.
+   * The neutral platform keeps the same output usable in Node and Workers.
    */
   pack: {
-    entry: ["src/index.ts"],
+    entry: { index: "src/index.ts", effect: "packages/effect-sdk/src/index.ts" },
     format: "esm",
     dts: true,
     sourcemap: true,
@@ -76,7 +73,7 @@ export default defineConfig({
     fixedExtension: false,
     platform: "neutral",
     target: "es2023",
-    deps: { neverBundle: true },
+    deps: { alwaysBundle: [/^@natewong1313\/tls-ts-/u], neverBundle: true },
   },
   test: {
     // The property suites run for seconds, and longer on a busy machine or a small CI runner. The
