@@ -3,7 +3,7 @@
  * with quic-go v0.67.0.
  *
  * Each Initial packet was decrypted and its CRYPTO frames reassembled before printing, so these are
- * complete handshake messages with their four-byte headers, as `accept` takes them. quic-go splits
+ * complete handshake messages with their four-byte headers, as a connection reads them. quic-go splits
  * the message over two datagrams and scatters it over CRYPTO frames that are out of order.
  */
 

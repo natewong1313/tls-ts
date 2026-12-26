@@ -2,7 +2,7 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "./testing/arbitraries";
-import { parseHello, parseOpening } from "./hello";
+import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
 import { encode, fields, h2, h3, list, standard, word } from "./testing/client-hello";
 
@@ -248,28 +248,4 @@ it("reports the offset of a nested failure from the start of the message", () =>
   expect(parse(input)).toMatchObject({
     failure: { message: `Expected 9 bytes at offset ${start + 6}, only 2 remain.` },
   });
-});
-
-const oneShot = (input: Uint8Array) =>
-  parseHello(input, { protocols: [h3], signatureScheme: 0x807 });
-
-it("fails a ClientHello that needs a retry when the caller cannot send one", () => {
-  const input = encode(standard().set(51, list([])));
-  expect(oneShot(input)).toMatchObject({
-    _tag: "Failure",
-    failure: { _tag: "TlsAlert", description: 40 },
-  });
-});
-
-it("returns the offer parseHello reads from a ClientHello it can answer", () => {
-  expect(oneShot(encode(standard()))).toEqual(
-    Result.succeed({
-      share: {
-        group: NAMED_GROUPS.find(({ id }) => id === 29),
-        key: Uint8Array.of(9, ...new Uint8Array(31)),
-      },
-      protocol: h3,
-      transportParameters: Uint8Array.of(7),
-    }),
-  );
 });

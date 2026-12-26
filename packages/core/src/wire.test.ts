@@ -9,8 +9,8 @@ it("reads a message only when its type and length match the input", () => {
         for (const length of [0, 1, 2, 255]) {
           for (let size = 0; size <= 6; size++) {
             const input = Uint8Array.of(type, high, middle, length, 7, 8).subarray(0, size);
-            const body = Result.map(readMessage(input, HandshakeType.ClientHello), (reader) =>
-              reader.readRemaining(),
+            const body = Result.flatMap(readMessage(input, HandshakeType.ClientHello), (reader) =>
+              reader.readBytes(reader.remaining),
             );
             const whole = type === 1 && high === 0 && middle === 0 && length + 4 === size;
             if (whole) expect(body).toEqual(Result.succeed(input.subarray(4)));

@@ -1,7 +1,8 @@
 import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import { expect } from "vite-plus/test";
-import { accept, makeServerIdentity, tlsLayer } from "./index";
+import { makeServerIdentity, tlsLayer } from "./index";
+import { openConnection } from "./testing/connection";
 import { p256Credentials } from "./testing/credentials";
 import { QUIC_GO_CLIENT_HELLOS } from "./testing/quic-go-client-hellos";
 import { HandshakeType } from "./wire";
@@ -17,7 +18,7 @@ for (const [index, clientHello] of QUIC_GO_CLIENT_HELLOS.entries()) {
         certificateChain,
         protocols: [protocol],
       });
-      const flight = yield* accept(identity, {
+      const { flight } = yield* openConnection(identity, {
         clientHello,
         transportParameters: new Uint8Array(),
       });

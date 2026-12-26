@@ -1,5 +1,5 @@
-import { Result } from "effect";
-import { Alert, alert, malformed, type TlsAlert } from "./errors";
+import { Bytes, Result } from "effect";
+import { Alert, malformed, refuse, type TlsAlert } from "./errors";
 
 /** The handshake messages of a server without client certificates or tickets (RFC 8446 §4). */
 export const HandshakeType = {
@@ -36,17 +36,12 @@ export const NULL_COMPRESSION = 0;
 
 const HEADER_LENGTH = 4;
 
+/** The longest vector a 3-byte prefix can hold. */
+const MAX_LENGTH = 0xffffff;
+
 type Width = 1 | 2 | 3;
 
-export const join = (...parts: readonly Uint8Array[]) => {
-  const bytes = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.length;
-  }
-  return bytes;
-};
+export const join = (...parts: readonly Uint8Array[]) => Bytes.concat(parts);
 
 export const u16 = (value: number) => Uint8Array.of(value >> 8, value);
 
@@ -73,34 +68,31 @@ export const message = (type: HandshakeType, ...parts: readonly Uint8Array[]) =>
 export const extension = (type: ExtensionType, ...parts: readonly Uint8Array[]) =>
   join(u16(type), vector(2, ...parts));
 
+/** Part of a handshake message, whose bytes share the message. */
+export interface Field {
+  readonly bytes: Uint8Array;
+  /** Where `bytes` starts in the message, so errors give offsets in the message. */
+  readonly offset: number;
+}
+
 /**
- * A cursor over part of a handshake message.
+ * A cursor over one field of a handshake message.
  *
- * Returned byte views share the input buffer.
+ * Returned byte views share the input buffer. A cursor moves as it reads, so a parsed value holds a
+ * `Field` and whoever interprets it starts a new reader.
  */
 export class TlsReader {
   private readonly bytes: Uint8Array;
   private readonly base: number;
   private offset = 0;
 
-  /** @param base - Where `bytes` starts in the message, so errors give offsets in the message. */
-  constructor(bytes: Uint8Array, base: number) {
+  constructor({ bytes, offset }: Field) {
     this.bytes = bytes;
-    this.base = base;
+    this.base = offset;
   }
 
   get remaining(): number {
     return this.bytes.length - this.offset;
-  }
-
-  /** Every byte this reader covers, including the ones it has read. */
-  get content(): Uint8Array {
-    return this.bytes;
-  }
-
-  /** A reader over the same bytes from their start, so a field can be read again. */
-  clone(): TlsReader {
-    return new TlsReader(this.bytes, this.base);
   }
 
   readBytes(length: number): Result.Result<Uint8Array, TlsAlert> {
@@ -114,28 +106,27 @@ export class TlsReader {
     return Result.succeed(this.bytes.subarray(start, this.offset));
   }
 
-  readRemaining(): Uint8Array {
-    const rest = this.bytes.subarray(this.offset);
-    this.offset = this.bytes.length;
-    return rest;
-  }
-
   readUint(width: Width): Result.Result<number, TlsAlert> {
     return Result.map(this.readBytes(width), (bytes) =>
       bytes.reduce((value, byte) => value * 256 + byte, 0),
     );
   }
 
-  /** Reads a length prefix of `width` bytes, and returns a reader over the bytes it covers. */
-  readVector(width: Width, min = 0, max = 0xffffff): Result.Result<TlsReader, TlsAlert> {
+  /** Reads a length prefix of `width` bytes, and returns the bytes it covers. */
+  readField(width: Width, min = 0, max = MAX_LENGTH): Result.Result<Field, TlsAlert> {
     const start = this.position;
     return Result.flatMap(this.readUint(width), (length) => {
       if (length < min || length > max) {
         return malformed(`Invalid vector length ${length} at offset ${start}.`);
       }
-      const base = this.position;
-      return Result.map(this.readBytes(length), (bytes) => new TlsReader(bytes, base));
+      const offset = this.position;
+      return Result.map(this.readBytes(length), (bytes) => ({ bytes, offset }));
     });
+  }
+
+  /** Reads a length prefix of `width` bytes, and returns a reader over the bytes it covers. */
+  readVector(width: Width, min = 0, max = MAX_LENGTH): Result.Result<TlsReader, TlsAlert> {
+    return Result.map(this.readField(width, min, max), (field) => new TlsReader(field));
   }
 
   /** Reads 2-byte values, such as cipher suites, until none are left. */
@@ -163,14 +154,15 @@ export class TlsReader {
 /** Reads the header of one complete handshake message, and returns a reader over its body. */
 export const readMessage = (input: Uint8Array, type: HandshakeType) =>
   Result.gen(function* () {
-    const cursor = new TlsReader(input, 0);
+    const cursor = new TlsReader({ bytes: input, offset: 0 });
     if ((yield* cursor.readUint(1)) !== type) {
-      return yield* Result.fail(
-        alert(Alert.UnexpectedMessage, `Expected handshake message ${type}.`),
-      );
+      return yield* refuse(Alert.UnexpectedMessage, `Expected handshake message ${type}.`);
     }
     const length = yield* cursor.readUint(3);
-    const body = new TlsReader(yield* cursor.readBytes(length), HEADER_LENGTH);
+    const body = new TlsReader({
+      bytes: yield* cursor.readBytes(length),
+      offset: HEADER_LENGTH,
+    });
     yield* cursor.end();
     return body;
   });

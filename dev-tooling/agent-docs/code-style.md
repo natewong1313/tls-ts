@@ -6,12 +6,15 @@ callers that own the QUIC transport.
 
 ## Types preserve evidence
 
-Parse untrusted bytes once, at the TLS boundary (`readMessage`, `parseHello`), and pass the parsed
-`ClientShare`, `TlsReader` and `ServerFlight` values inward. A module that receives one of those types
+Parse untrusted bytes once, at the TLS boundary (`readMessage`, `readClientHello`), and pass the parsed
+`ClientHello`, `ClientShare` and `ServerFlight` values inward. A module that receives one of those types
 works with it directly.
 
 Keep the strongest type a value already has. A signature states what the function accepts and
 produces: `Uint8Array` in, `Result<ClientShare, TlsAlert>` out, not a generic record or `unknown`.
+
+A parsed value holds a `Field`, never a `TlsReader`: a reader moves as it is read, so whoever
+interprets a field starts a new one.
 
 Derive a constrained value with a total function or a lookup table instead of a cast:
 
@@ -45,8 +48,8 @@ Every failure is a `Schema.TaggedError` carrying typed context and a `message` t
 writes. Context fields hold the offsets, lengths, and codes a trace needs to reconstruct the read; no
 error carries key material or handshake bytes, so every error is safe to log.
 
-A failure that crosses the package boundary joins a union the caller matches on: `AcceptError` in
-`accept.ts` is `QuicProtocolViolation | TlsAlert`, and `index.ts` re-exports both. Messages name the
+A failure that crosses the package boundary joins a union the caller matches on: `HandshakeError` in
+`errors.ts` is `QuicProtocolViolation | TlsAlert`, and `index.ts` re-exports both. Messages name the
 operation, the bytes, and the rule:
 
 ```ts
@@ -70,8 +73,8 @@ returns, and `.pipe(...)` for one transform or for cross-cutting policy such as 
 tracing, and error translation. The parse path uses the same shape with `Result.gen`, and
 `Result.map`/`Result.flatMap` for a single step.
 
-Name an operation that shows up in a trace with `Effect.fn("Capability.operation")`. `accept` and the
-returned `finish` are `Effect.fn("Tls.accept")` and `Effect.fn("Tls.finish")`; a helper that never
+Name an operation that shows up in a trace with `Effect.fn("Capability.operation")`. Reading a
+message is `Effect.fn("Tls.read")`; a helper that never
 reaches a trace is `Effect.fnUntraced`.
 
 Import stable Effect modules from the package root and combine them in one declaration:
@@ -89,9 +92,9 @@ composition root, and the package never provides a layer itself.
 
 A capability the platform supplies comes from `effect/crypto`: `Digest`, `KeyAgreement`, `Mac`,
 `SecureRandom` and `Signature` stay in the requirement channel until the caller provides them. A
-function states the requirement it uses, as `ServerFlight.finish` states `Mac.Mac`.
+function states the requirement it uses, as `PendingFinished.verify` states `Mac.Mac`.
 
-Per-handshake state is a value, not a capability: `FinishedGate` and `ServerFlight` belong to one
+Per-handshake state is a value, not a capability: `PendingFinished` and `ServerFlight` belong to one
 connection, and a Layer would tie them to a provide-scope they cannot outlive.
 
 ## Schemas

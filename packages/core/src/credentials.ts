@@ -10,10 +10,10 @@ import {
   KeyUsageFlags,
   Version,
 } from "@peculiar/asn1-x509";
-import { Effect, Result } from "effect";
+import { Bytes, Effect, Result } from "effect";
 import { KeyFormat, Signature } from "effect/crypto";
 import { InvalidServerIdentity } from "./errors";
-import type { ServerIdentityOptions } from "./server-identity";
+import type { ServerKeyAlgorithm } from "./signature-scheme";
 
 const invalid = (message: string) => new InvalidServerIdentity({ message });
 
@@ -27,7 +27,7 @@ const decode = <A>(input: Uint8Array, schema: new () => A, field: string) =>
       },
       catch: () => invalid(`Cannot parse ${field}.`),
     });
-    if (input.length !== encoded.length || !encoded.every((byte, i) => byte === input[i])) {
+    if (!Bytes.Equivalence(input, encoded)) {
       return yield* Result.fail(invalid(`Expected one DER value for ${field}.`));
     }
     return value;
@@ -86,8 +86,9 @@ export const validateCredentials = Effect.fn("Tls.validateCredentials")(
   function* ({
     certificateChain,
     privateKey,
-  }: Pick<ServerIdentityOptions, "privateKey"> & {
+  }: {
     readonly certificateChain: readonly Uint8Array[];
+    readonly privateKey: Signature.PrivateKey<ServerKeyAlgorithm>;
   }) {
     const leaf = yield* Effect.fromResult(parseCertificate(certificateChain[0], 0));
     for (let i = 1; i < certificateChain.length; i++) {

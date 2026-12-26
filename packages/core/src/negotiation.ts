@@ -1,0 +1,246 @@
+import { Bytes, Data, Result } from "effect";
+import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
+import {
+  Alert,
+  type HandshakeError,
+  illegal,
+  QuicProtocolViolation,
+  refuse,
+  type TlsAlert,
+} from "./errors";
+import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import {
+  ExtensionType,
+  LEGACY_VERSION,
+  NULL_COMPRESSION,
+  TLS_1_3,
+  TLS_AES_128_GCM_SHA256,
+  TlsReader,
+} from "./wire";
+
+/** What the server brings to a negotiation. */
+export interface ServerPreferences {
+  /** ALPN names in order of preference. */
+  readonly protocols: readonly Uint8Array[];
+  /** The one signature scheme the private key can sign with. */
+  readonly signatureScheme: number;
+}
+
+/** The key share the server chose from the client's. */
+export interface ClientShare {
+  readonly group: NamedGroup;
+  readonly key: Uint8Array;
+}
+
+/** What the server has from a ClientHello it can answer without a retry. */
+export interface ReadyFields {
+  readonly share: ClientShare;
+  readonly protocol: Uint8Array;
+  readonly transportParameters: Uint8Array;
+}
+
+/** What the server has from a ClientHello it needs a retry to answer. */
+export interface RetryFields {
+  /** The group to ask for: a group both endpoints support, which the client did not share. */
+  readonly group: NamedGroup;
+  /** The client's encoded transport parameters, from the first ClientHello. */
+  readonly transportParameters: Uint8Array;
+  /** The first ClientHello, whose fields the retried one must repeat (RFC 8446 §4.1.2). */
+  readonly hello: ClientHello;
+}
+
+/** What the server can do with a first ClientHello. */
+export type Opening = Data.TaggedEnum<{
+  Retry: RetryFields;
+  Ready: ReadyFields;
+}>;
+
+const Opening = Data.taggedEnum<Opening>();
+
+/** What a ClientHello offers that this server can use, before it chooses a key share. */
+interface HelloOffer {
+  readonly groups: readonly number[];
+  readonly shares: ReadonlyMap<number, Uint8Array>;
+  readonly protocol: Uint8Array;
+  readonly transportParameters: Uint8Array;
+}
+
+/** An extension that holds one vector and nothing else. */
+interface ListExtension {
+  readonly type: number;
+  /** The alert a ClientHello without the extension gets. */
+  readonly missing: Alert;
+  /** Bytes in the vector's length prefix. */
+  readonly width: 1 | 2;
+  /** The shortest vector allowed, in bytes. */
+  readonly min: number;
+}
+
+const SUPPORTED_VERSIONS: ListExtension = {
+  type: ExtensionType.SupportedVersions,
+  missing: Alert.ProtocolVersion,
+  width: 1,
+  min: 2,
+};
+
+const SIGNATURE_ALGORITHMS: ListExtension = {
+  type: ExtensionType.SignatureAlgorithms,
+  missing: Alert.MissingExtension,
+  width: 2,
+  min: 2,
+};
+
+const SUPPORTED_GROUPS: ListExtension = {
+  type: ExtensionType.SupportedGroups,
+  missing: Alert.MissingExtension,
+  width: 2,
+  min: 2,
+};
+
+/** `key_share`, which may be empty to ask for a HelloRetryRequest (RFC 8446 §4.2.8). */
+const KEY_SHARE: ListExtension = {
+  type: ExtensionType.KeyShare,
+  missing: Alert.MissingExtension,
+  width: 2,
+  min: 0,
+};
+
+const ALPN: ListExtension = {
+  type: ExtensionType.Alpn,
+  missing: Alert.NoApplicationProtocol,
+  width: 2,
+  min: 2,
+};
+
+const readList = (extensions: Extensions, { type, missing, width, min }: ListExtension) =>
+  Result.gen(function* () {
+    const content = new TlsReader(yield* required(extensions, type, missing));
+    const list = yield* content.readVector(width, min);
+    yield* content.end();
+    return list;
+  });
+
+const readCodeList = (extensions: Extensions, extension: ListExtension) =>
+  Result.flatMap(readList(extensions, extension), (list) => list.readCodes());
+
+/** Reads the key shares, which must follow the order of supported_groups (RFC 8446 §4.2.8). */
+const readShares = (groups: readonly number[], cursor: TlsReader) =>
+  Result.gen(function* () {
+    const shares = new Map<number, Uint8Array>();
+    const order = new Map(groups.map((group, index) => [group, index]));
+    let previous = -1;
+    while (cursor.remaining > 0) {
+      const group = yield* cursor.readUint(2);
+      const key = yield* cursor.readField(2, 1);
+      const index = order.get(group);
+      if (index === undefined || index <= previous) {
+        return yield* illegal("Key shares must follow supported_groups without duplicates.");
+      }
+      previous = index;
+      shares.set(group, key.bytes);
+    }
+    return shares;
+  });
+
+const selectProtocol = (protocols: readonly Uint8Array[], cursor: TlsReader) =>
+  Result.gen(function* () {
+    const offered: Uint8Array[] = [];
+    while (cursor.remaining > 0) offered.push((yield* cursor.readField(1, 1)).bytes);
+    const selected = protocols.find((protocol) =>
+      offered.some((name) => Bytes.Equivalence(name, protocol)),
+    );
+    return (
+      selected ?? (yield* refuse(Alert.NoApplicationProtocol, "No shared application protocol."))
+    );
+  });
+
+/** Checks the fields that TLS 1.3 over QUIC gives one legal value (RFC 8446 §4.1.2, RFC 9001 §8.4). */
+const checkLegacyFields = ({
+  legacyVersion,
+  sessionId,
+  compression,
+}: ClientHello): Result.Result<void, HandshakeError> => {
+  if (legacyVersion !== LEGACY_VERSION) {
+    return refuse(Alert.ProtocolVersion, "Invalid legacy version.");
+  }
+  if (sessionId.length > 0) {
+    return Result.fail(
+      new QuicProtocolViolation({ message: "QUIC requires an empty legacy_session_id." }),
+    );
+  }
+  return compression.length === 1 && compression[0] === NULL_COMPRESSION
+    ? Result.void
+    : illegal("Expected null compression.");
+};
+
+/** Reads what a ClientHello offers, leaving the choice of key share to its caller. */
+export const readOffer = (
+  hello: ClientHello,
+  { protocols, signatureScheme }: ServerPreferences,
+): Result.Result<HelloOffer, HandshakeError> =>
+  Result.gen(function* () {
+    const { extensions } = hello;
+    yield* checkLegacyFields(hello);
+    const suites = yield* new TlsReader(hello.suites).readCodes();
+    if (!(yield* readCodeList(extensions, SUPPORTED_VERSIONS)).includes(TLS_1_3)) {
+      return yield* refuse(Alert.ProtocolVersion, "TLS 1.3 required.");
+    }
+    if (!suites.includes(TLS_AES_128_GCM_SHA256)) {
+      return yield* refuse(Alert.HandshakeFailure, "TLS_AES_128_GCM_SHA256 required.");
+    }
+    if (!(yield* readCodeList(extensions, SIGNATURE_ALGORITHMS)).includes(signatureScheme)) {
+      return yield* refuse(Alert.HandshakeFailure, "No shared signature scheme.");
+    }
+    const groups = yield* readCodeList(extensions, SUPPORTED_GROUPS);
+    const shares = yield* readShares(groups, yield* readList(extensions, KEY_SHARE));
+    const protocol = yield* selectProtocol(protocols, yield* readList(extensions, ALPN));
+    const parameters = yield* required(
+      extensions,
+      ExtensionType.QuicTransportParameters,
+      Alert.MissingExtension,
+    );
+    return { groups, shares, protocol, transportParameters: parameters.bytes };
+  });
+
+/** Checks that a share has the encoding of its group (RFC 8446 §4.2.8.2). */
+export const shareFor = (
+  group: NamedGroup,
+  key: Uint8Array,
+): Result.Result<ClientShare, TlsAlert> =>
+  group.isShare(key)
+    ? Result.succeed({ group, key })
+    : illegal(`Malformed ${group.algorithm.name} key share.`);
+
+/** Chooses between the shares a ClientHello carries and asking for another. */
+const choose = (
+  hello: ClientHello,
+  { groups, shares, protocol, transportParameters }: HelloOffer,
+): Result.Result<Opening, HandshakeError> => {
+  for (const group of NAMED_GROUPS) {
+    const key = shares.get(group.id);
+    if (key !== undefined) {
+      return Result.map(shareFor(group, key), (share) =>
+        Opening.Ready({ share, protocol, transportParameters }),
+      );
+    }
+  }
+  const group = NAMED_GROUPS.find(({ id }) => groups.includes(id));
+  return group === undefined
+    ? refuse(Alert.HandshakeFailure, "No shared group.")
+    : Result.succeed(Opening.Retry({ group, transportParameters, hello }));
+};
+
+/**
+ * Reads a first ClientHello and says whether the server can proceed or needs a retry.
+ *
+ * A retry asks for a group both endpoints support, which the client did not share, so the group it
+ * names always differs from every share of the first ClientHello (RFC 8446 §§4.1.4, 4.2.8).
+ */
+export const parseOpening = (
+  message: Uint8Array,
+  preferences: ServerPreferences,
+): Result.Result<Opening, HandshakeError> =>
+  Result.gen(function* () {
+    const hello = yield* readClientHello(message);
+    return yield* choose(hello, yield* readOffer(hello, preferences));
+  });

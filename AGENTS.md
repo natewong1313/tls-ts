@@ -31,14 +31,16 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 | Change                                       | Files                                      |
 | -------------------------------------------- | ------------------------------------------ |
+| One server handshake, its states and events  | `packages/core/src/connection.ts`          |
 | Handshake framing, `TlsReader`, byte writers | `packages/core/src/wire.ts`                |
-| ClientHello parsing, extension selection     | `packages/core/src/hello.ts`               |
+| ClientHello parsing                          | `packages/core/src/client-hello.ts`        |
+| Version, suite, ALPN and key share choice    | `packages/core/src/negotiation.ts`         |
+| The ClientHello after a HelloRetryRequest    | `packages/core/src/hello-retry.ts`         |
 | Key schedule, transcript hash, Finished MAC  | `packages/core/src/schedule.ts`            |
-| Server flight assembly, `accept`, `finish`   | `packages/core/src/accept.ts`              |
+| ServerHello, HelloRetryRequest, the flight   | `packages/core/src/server-flight.ts`       |
 | Certificate chain, CertificateVerify signing | `packages/core/src/server-identity.ts`     |
 | Startup credential checks                    | `packages/core/src/credentials.ts`         |
 | Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`              |
-| One client Finished                          | `packages/core/src/gate.ts`                |
 | Signature schemes                            | `packages/core/src/signature-scheme.ts`    |
 | Named groups and key shares                  | `packages/core/src/named-group.ts`         |
 | Cryptography layer                           | `packages/core/src/tls-layer.ts`           |
