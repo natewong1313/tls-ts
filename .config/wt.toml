@@ -1,5 +1,5 @@
-# The `.pi` symlink is tracked, so git already puts it in every worktree. The clones made by
-# `vp run setup-agents` and `.env` are gitignored and need the copy.
+# The `.pi` directory is tracked, so git already puts it in every worktree. The clones made by
+# `vp run fetch-references` and `.env` are gitignored and need the copy.
 [post-start]
 copy = "wt step copy-ignored"
 

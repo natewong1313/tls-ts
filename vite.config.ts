@@ -11,16 +11,10 @@ import { configDefaults } from "vite-plus/test/config";
  */
 
 /**
- * Paths this repo does not write: agent tooling's config and skills, and the upstream repositories
- * cloned for reference. The root `.pi` is a symlink into `dev-tooling/agent-config`, so both views of
- * it are skipped.
+ * Paths this repo does not write: pi's config and skills, and the upstream repositories cloned for
+ * reference.
  */
-const ignoredPaths = [
-  ".agents/**",
-  ".pi/**",
-  "dev-tooling/agent-config/.pi/**",
-  "dev-tooling/reference-repos/**",
-];
+const ignoredPaths = [".agents/**", ".pi/**", "dev-tooling/reference-repos/**"];
 
 export default defineConfig({
   fmt: {

@@ -55,7 +55,7 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | Reference map for TLS questions              | `dev-tooling/agent-docs/tls-references.md` |
 | Settled design choices                       | `dev-tooling/agent-docs/tls-decisions.md`  |
 | Repo lint rules                              | `dev-tooling/oxlint/plugin.ts`             |
-| Agent tool config, the root `.pi` symlink    | `dev-tooling/agent-config/`                |
+| pi config, MCP servers                       | `.pi/`                                     |
 | Skills                                       | `.agents/skills/`                          |
 | What the published tarball must do           | `dev-tooling/package-check/`               |
 | What CI runs                                 | `.github/workflows/verify.yml`             |
@@ -75,14 +75,14 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 ## Commands
 
-| Command               | Use                                                 |
-| --------------------- | --------------------------------------------------- |
-| `vp run check`        | Format, lint, and type check, with the Effect rules |
-| `vp run lint`         | Lint alone, when a fix does not need types          |
-| `vp test`             | All suites                                          |
-| `vp test run <file>`  | One suite                                           |
-| `vp run verify`       | Everything CI runs: check, then all suites          |
-| `vp run setup-agents` | Link `.pi`, and fetch the pinned references         |
+| Command                   | Use                                                 |
+| ------------------------- | --------------------------------------------------- |
+| `vp run check`            | Format, lint, and type check, with the Effect rules |
+| `vp run lint`             | Lint alone, when a fix does not need types          |
+| `vp test`                 | All suites                                          |
+| `vp test run <file>`      | One suite                                           |
+| `vp run verify`           | Everything CI runs: check, then all suites          |
+| `vp run fetch-references` | Fetch the pinned references                         |
 
 `vp run check` and `vp run lint` go through `effect-tsgo`, which loads the patched Oxlint that
 provides the `effecttsgo/*` rules. Plain `vp check` fails with `Unknown plugin: 'effecttsgo'`, so use

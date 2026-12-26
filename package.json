@@ -42,7 +42,7 @@
     "provenance": true
   },
   "scripts": {
-    "setup-agents": "node dev-tooling/agent-config/setup-agents.mjs",
+    "fetch-references": "node dev-tooling/fetch-references.mjs",
     "build": "vp pack",
     "check": "effect-tsgo vp check",
     "lint": "effect-tsgo vp lint",

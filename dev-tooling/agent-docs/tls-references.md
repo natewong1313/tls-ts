@@ -1,6 +1,6 @@
 # TLS references
 
-Where to look up a protocol question. `vp run setup-agents` fetches everything here into
+Where to look up a protocol question. `vp run fetch-references` fetches everything here into
 `dev-tooling/reference-repos/`, at the fixed commits this table was written for. That directory is
 gitignored, so search it with `rg --no-ignore` or `grep -r`; a plain `rg` finds nothing and says
 nothing.
@@ -20,7 +20,7 @@ example, says what a server does with a PSK offer it will not use; the extension
 
 ## rustls shows how
 
-Paths are relative to `rustls/`. This is rustls at the commit `setup-agents.mjs` pins, with the
+Paths are relative to `rustls/`. This is rustls at the commit `fetch-references.mjs` pins, with the
 AWS-LC provider, so a symbol that is missing may be behind a feature rather than absent.
 
 | Topic                                       | rustls                                                                                                  |
@@ -53,5 +53,5 @@ text settles it.
 rustls is the only TLS implementation pinned here, because it is the one this package follows. A
 question that rustls alone cannot settle — because rustls makes a choice the RFC leaves open — needs
 another voice. Add the repository to `REFERENCE_REPOSITORIES` in
-`dev-tooling/agent-config/setup-agents.mjs` with a fixed commit, add its paths to the table above, and
-run `vp run setup-agents`. Say in the answer which implementations you read.
+`dev-tooling/fetch-references.mjs` with a fixed commit, add its paths to the table above, and
+run `vp run fetch-references`. Say in the answer which implementations you read.
