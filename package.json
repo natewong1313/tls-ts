@@ -1,12 +1,11 @@
 {
   "name": "@natewong1313/tls-ts",
   "version": "0.1.1",
-  "description": "A TLS 1.3 server handshake for QUIC, in TypeScript on Effect. Consumes complete handshake messages and returns the server flight and traffic secrets.",
+  "description": "TLS library for Typescript, with support for Effect",
   "keywords": [
     "cryptography",
     "effect",
     "handshake",
-    "quic",
     "tls",
     "tls1.3",
     "typescript"
