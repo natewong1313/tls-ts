@@ -1,5 +1,5 @@
 import { Bytes, Effect, Option } from "effect";
-import { KeyAgreement } from "effect/crypto";
+import type { Client } from "./client";
 import {
   type ClientHelloFields,
   clientHello,
@@ -326,7 +326,8 @@ export interface PskProofOptions {
   readonly hash: HashName;
   /** The PSK the handshake resumes, or none when it is a full handshake. */
   readonly psk: Option.Option<Uint8Array>;
-  readonly pair: KeyAgreement.KeyPair<KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">>;
+  /** The client whose share the server answered, which owns the group's secret. */
+  readonly client: Client;
   readonly serverShare: Uint8Array;
   /** The complete messages the transcript hashes before the flight. */
   readonly before: readonly Uint8Array[];
@@ -343,15 +344,13 @@ export interface PskProofOptions {
 export const pskProof = Effect.fnUntraced(function* ({
   hash,
   psk,
-  pair,
+  client,
   serverShare,
   before,
   initial,
   handshake,
 }: PskProofOptions) {
-  const agreement = yield* KeyAgreement.KeyAgreement;
-  const peer = yield* KeyAgreement.publicKey(pair.publicKey.algorithm, serverShare);
-  const shared = yield* agreement.deriveSharedSecret(pair.privateKey, peer);
+  const shared = yield* client.secret(serverShare);
   const hellos = Bytes.concat([...before, initial]);
   const early = yield* earlySecret(hash, psk);
   const handshakeSecret = yield* Effect.flatMap(derive(hash, early, "derived"), (salt) =>

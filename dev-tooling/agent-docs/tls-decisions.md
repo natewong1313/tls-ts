@@ -12,6 +12,45 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## Whether a server runs X25519MLKEM768 by default (2026-12-26)
+
+**Decision:** Only when the caller names it in `namedGroups`. Without the option a server negotiates
+X25519, then secp256r1, and never selects or requests group 4588.
+**Why:** RFC 10024 §7.1 registers the group and marks it Recommended, but nothing requires a server to
+enable it. rustls puts it first in its default groups (`rustls-aws-lc-rs/src/kx.rs:19`). This package's
+`engines` include Node versions whose WebCrypto has no ML-KEM-768, so a default would fail
+`makeServerIdentity` on every such runtime. Supervisor, delegated by the user.
+**Rejected:** on by default, which is what rustls does and which would break callers on Node 20 and 22
+who never asked for the group; and a separate connection option, which would split the key exchange
+policy away from the rest of the identity.
+
+## What a server does when the runtime has no ML-KEM-768 (2026-12-26)
+
+**Decision:** `makeServerIdentity` fails with `InvalidServerIdentity`, naming the group and ML-KEM-768,
+before any connection exists. A handshake never falls back to a classical group because ML-KEM is
+missing.
+**Why:** RFC 10024 §4.2 requires the encapsulation key check of FIPS 203 §7.2 and `illegal_parameter`
+when it fails, so a runtime that cannot encapsulate cannot serve the group at all. Failing at startup
+says so once, and a silent downgrade would leave the caller believing it negotiated a post-quantum
+group. Supervisor, delegated by the user.
+**Rejected:** choosing a classical group at handshake time, which hides a configuration mistake behind
+a successful connection; and reporting it as `internal_error` during the handshake, which blames one
+connection instead of the configuration.
+
+## Which group a server picks when the client shares more than one (2026-12-26)
+
+**Decision:** The first group in the server's `namedGroups` order for which the client sent a share that
+fits. Only when there is none does the server send a HelloRetryRequest, and it asks for the first group
+in server order that the client lists.
+**Why:** RFC 8446 §4.2.8 lets the server pick any group the client listed, and §4.1.4 allows the retry,
+so the RFC does not say whether a usable share or the client's order wins. A usable share saves a round
+trip, which is what a client that lists the hybrid and shares only X25519 is offering. rustls's default
+selector prefers the client's order and retries even when a later group has a share
+(`rustls/src/server/config.rs:809`, `:840`), so this is a deliberate difference. Supervisor, delegated
+by the user.
+**Rejected:** rustls's client-order rule, which adds a round trip to the common ClientHello that lists
+the hybrid group and shares only a classical one.
+
 ## Which ticket a server resumes with (2026-12-26)
 
 **Decision:** The cipher suite is chosen first, as it always is, and then the first identity in the

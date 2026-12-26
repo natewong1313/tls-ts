@@ -6,11 +6,14 @@ import {
   type Client,
   CLIENT_PARAMETERS,
   clientProof,
+  type Group,
   hello,
   makeClient,
+  makeHybridClient,
   messageHash,
   P256,
   X25519,
+  X25519MLKEM768,
 } from "../../core/src/testing/client";
 import { h2, h3 } from "../../core/src/testing/client-hello";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
@@ -29,6 +32,7 @@ import {
   InvalidServerIdentity as EffectInvalidServerIdentity,
   makeServerIdentity as makeEffectIdentity,
   makeSessionTickets as makeEffectTickets,
+  NamedGroup as EffectNamedGroup,
   QuicProtocolViolation as EffectQuicProtocolViolation,
   TlsAlert as EffectTlsAlert,
   tlsLayer,
@@ -39,6 +43,7 @@ import {
   InvalidServerIdentity,
   makeServerIdentity as makeNativeIdentity,
   makeSessionTickets as makeNativeTickets,
+  NamedGroup,
   QuicProtocolViolation,
   Secret,
   TlsAlert,
@@ -87,11 +92,13 @@ interface Fixture {
   readonly client: Client;
 }
 
-const fixture = (): Promise<Fixture> =>
+/** A fixture whose client shares `group`. */
+const fixture = (group: Group | typeof X25519MLKEM768 = X25519): Promise<Fixture> =>
   Effect.runPromise(
     Effect.gen(function* () {
       const credentials = yield* ed25519Credentials;
-      const client = yield* makeClient(X25519);
+      const client =
+        group === X25519MLKEM768 ? yield* makeHybridClient() : yield* makeClient(group);
       const pkcs8 = yield* KeyFormat.encode(KeyFormat.pkcs8, credentials.privateKey);
       const cryptoKey = yield* Effect.promise(() =>
         crypto.subtle.importKey("pkcs8", Uint8Array.from(pkcs8), { name: "Ed25519" }, true, [
@@ -112,6 +119,7 @@ const nativeSdk = (fixture: Fixture): Sdk => ({
       certificateChain: fixture.credentials.certificateChain,
       privateKey: fixture.cryptoKey,
       protocols: protocols(),
+      namedGroups: [NamedGroup.X25519MlKem768, NamedGroup.X25519],
     });
     const tickets = await Option.match(ticketKey, {
       onNone: () => Promise.resolve(undefined),
@@ -137,6 +145,7 @@ const effectSdk = (fixture: Fixture): Sdk => ({
         certificateChain: fixture.credentials.certificateChain,
         privateKey: fixture.credentials.privateKey,
         protocols: protocols(),
+        namedGroups: [EffectNamedGroup.X25519MlKem768, EffectNamedGroup.X25519],
       }).pipe(Effect.provide(tlsLayer)),
     );
     const tickets = await Option.match(ticketKey, {
@@ -163,13 +172,32 @@ const effectSdk = (fixture: Fixture): Sdk => ({
 
 interface Flow {
   readonly name: string;
+  /** The group the client shares. */
+  readonly group: Group | typeof X25519MLKEM768;
   readonly groups: readonly number[];
   readonly retry: boolean;
 }
 
 const FLOWS: readonly Flow[] = [
-  { name: "an X25519 share", groups: [X25519], retry: false },
-  { name: "an X25519 share after a HelloRetryRequest", groups: [P256, X25519], retry: true },
+  { name: "an X25519 share", group: X25519, groups: [X25519], retry: false },
+  {
+    name: "an X25519 share after a HelloRetryRequest",
+    group: X25519,
+    groups: [P256, X25519],
+    retry: true,
+  },
+  {
+    name: "an X25519MLKEM768 share",
+    group: X25519MLKEM768,
+    groups: [X25519MLKEM768],
+    retry: false,
+  },
+  {
+    name: "an X25519MLKEM768 share after a HelloRetryRequest",
+    group: X25519MLKEM768,
+    groups: [X25519MLKEM768],
+    retry: true,
+  },
 ];
 
 const firstInitial = (events: readonly Event[]): InitialView => {
@@ -329,13 +357,13 @@ const run = async (
 
 for (const flow of FLOWS) {
   it(`completes a handshake with ${flow.name} in both SDKs`, async () => {
-    const setup = await fixture();
+    const setup = await fixture(flow.group);
     const native = await run(nativeSdk(setup), setup, flow);
     expect(native).toEqual(await run(effectSdk(setup), setup, flow));
   });
 
   it(`issues the same tickets with ${flow.name} in both SDKs`, async () => {
-    const setup = await fixture();
+    const setup = await fixture(flow.group);
     const native = await run(nativeSdk(setup), setup, flow, Option.some(TICKET_KEY.slice()));
     expect(native.tickets).toHaveLength(2);
     expect(native.tickets.map(({ lifetime }) => lifetime)).toEqual([
@@ -401,6 +429,30 @@ it("reports the same IllegalParameter for a retried ClientHello with no share", 
   expect(effect.pending).toBe(0);
 });
 
+it("reports an empty group list the same way in both SDKs", async () => {
+  const setup = await fixture();
+  const config = {
+    certificateChain: setup.credentials.certificateChain,
+    protocols: protocols(),
+    namedGroups: [],
+  };
+  const native = await raised(() =>
+    makeNativeIdentity({ ...config, privateKey: setup.cryptoKey }).then(() => undefined),
+  );
+  const effect = await raised(() =>
+    Effect.runPromise(
+      makeEffectIdentity({ ...config, privateKey: setup.credentials.privateKey }).pipe(
+        Effect.provide(tlsLayer),
+      ),
+    ).then(() => undefined),
+  );
+  expect(instance(native, InvalidServerIdentity, "InvalidServerIdentity").message).toBe(
+    "Cannot serve this identity: it needs at least one group.",
+  );
+  expect(native).not.toBeInstanceOf(EffectInvalidServerIdentity);
+  expect(failureOf(effect)).toEqual(failureOf(native));
+});
+
 it("reports the same QUIC protocol violation in both SDKs", async () => {
   const setup = await fixture();
   const message = hello([X25519], [[X25519, setup.client.key]], Uint8Array.of(1));
@@ -464,7 +516,7 @@ const resumedIn = async (sdk: Sdk, setup: Fixture) => {
     pskProof({
       hash: HASH,
       psk: Option.none(),
-      pair: setup.client.pair,
+      client: setup.client,
       serverShare: readServerHello(firstFlight.initial).keyShare,
       before: [firstHello],
       initial: firstFlight.initial,
@@ -504,7 +556,7 @@ const resumedIn = async (sdk: Sdk, setup: Fixture) => {
     pskProof({
       hash: HASH,
       psk: Option.some(psk),
-      pair: side.pair,
+      client: side,
       serverShare: serverHello.keyShare,
       before: [offered.message],
       initial: flight.initial,

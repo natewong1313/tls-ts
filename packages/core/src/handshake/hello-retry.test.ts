@@ -2,9 +2,9 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Option, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
-import { CipherSuite } from "../wire/codes";
+import { CipherSuite, NamedGroup } from "../wire/codes";
 import { parseSecondHello } from "./hello-retry";
-import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { NAMED_GROUPS, type SupportedGroup } from "./named-group";
 import { parseOpening, type RetryFields, type ServerPreferences } from "./negotiation";
 import {
   clientHello,
@@ -25,7 +25,7 @@ const P256 = 23;
 /** A group the server does not support. */
 const P384 = 24;
 
-const group = (id: number): NamedGroup =>
+const group = (id: number): SupportedGroup =>
   Option.getOrThrow(Option.fromUndefinedOr(NAMED_GROUPS.find((candidate) => candidate.id === id)));
 
 const x25519 = group(X25519);
@@ -33,6 +33,7 @@ const x25519 = group(X25519);
 const identity = {
   protocols: [h3],
   cipherSuites: [CipherSuite.Aes128GcmSha256],
+  namedGroups: [NamedGroup.X25519, NamedGroup.SecP256r1],
   credentials: [{ signatureScheme: 0x807 }],
   hosts: Option.none(),
 };
@@ -41,6 +42,7 @@ const identity = {
 const mixedIdentity = {
   protocols: [h3],
   cipherSuites: [CipherSuite.Aes128GcmSha256],
+  namedGroups: [NamedGroup.X25519, NamedGroup.SecP256r1],
   credentials: [{ signatureScheme: 0x805 }, { signatureScheme: 0x403 }],
   hosts: Option.none(),
 } satisfies ServerPreferences;

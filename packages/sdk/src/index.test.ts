@@ -15,10 +15,14 @@ import {
   InvalidSessionTickets,
   makeServerIdentity,
   makeSessionTickets,
+  NamedGroup,
   QuicProtocolViolation,
   Secret,
   TlsAlert,
 } from "./index";
+
+/** Bytes of a ServerHello that carries a 32-byte X25519 share. */
+const X25519_SERVER_HELLO_LENGTH = 90;
 
 const cases = [
   { credentials: ed25519Credentials, algorithm: { name: "Ed25519" } },
@@ -198,4 +202,22 @@ it("reports an invalid ticket configuration as a native error", async () => {
     name: "InvalidSessionTickets",
     message: "Cannot issue session tickets: every key must be 32 bytes.",
   });
+});
+
+it("accepts X25519MLKEM768 and rejects a group list it cannot serve", async () => {
+  const input = await options(cases[0]);
+  await expect(makeServerIdentity({ ...input, namedGroups: [] })).rejects.toBeInstanceOf(
+    InvalidServerIdentity,
+  );
+  const identity = await makeServerIdentity({
+    ...input,
+    namedGroups: [NamedGroup.X25519MlKem768, NamedGroup.X25519],
+  });
+  const connection = createServerConnection(identity, Uint8Array.of(9));
+  await connection.read(encode(standard()));
+  const [flight] = connection.output();
+  if (flight === undefined || !("handshake" in flight)) {
+    throw new Error("Expected a server flight.");
+  }
+  expect(flight.initial).toHaveLength(X25519_SERVER_HELLO_LENGTH);
 });

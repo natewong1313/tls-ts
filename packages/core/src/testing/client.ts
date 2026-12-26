@@ -1,5 +1,5 @@
-import { Effect, Option } from "effect";
-import { KeyAgreement } from "effect/crypto";
+import { Bytes, Effect, Option } from "effect";
+import { type CryptoError, KeyAgreement } from "effect/crypto";
 import type { CipherSuite } from "../wire/codes";
 import { suiteFor } from "../handshake/schedule";
 import {
@@ -11,6 +11,7 @@ import {
   h3,
   type KeyShare,
 } from "./client-hello";
+import { makeMlKemClient } from "./mlkem";
 
 /** The X25519 named group (RFC 8446 §4.2.7). */
 export const X25519 = 29;
@@ -18,8 +19,14 @@ export const X25519 = 29;
 /** The secp256r1 named group (RFC 8446 §4.2.7). */
 export const P256 = 23;
 
-/** A named group the client can generate a key pair for. */
+/** The X25519MLKEM768 named group (RFC 10024 §7.1). */
+export const X25519MLKEM768 = 4588;
+
+/** A named group the client can generate a classical key pair for. */
 export type Group = typeof X25519 | typeof P256;
+
+/** Bytes of an ML-KEM-768 ciphertext, which starts the group's server share (RFC 10024 §4.2). */
+const CIPHERTEXT_LENGTH = 1088;
 
 type GroupAlgorithm = KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
 
@@ -67,18 +74,73 @@ export const hello = (
   extra: readonly Extension[] = [],
 ) => clientHello({ ...CLIENT_HELLO, groups, shares, session, suites, extra });
 
-/** One client key share: its group, the key pair behind it, and its encoded public key. */
+/** One client key share: its group, the bytes to send, and the secret they imply. */
 export interface Client {
-  readonly group: Group;
-  readonly pair: KeyAgreement.KeyPair<GroupAlgorithm>;
+  readonly group: Group | typeof X25519MLKEM768;
+  /** The encoded share the ClientHello carries. */
   readonly key: Uint8Array;
+  /** The secret the server's share for this group implies (RFC 8446 §7.4.2, RFC 10024 §4.3). */
+  readonly secret: (
+    serverShare: Uint8Array,
+  ) => Effect.Effect<Uint8Array, CryptoError.CryptoError, KeyAgreement.KeyAgreement>;
 }
+
+/** The classical half of a client share, which agrees on its own secret. */
+const classicalClient = (
+  group: Group,
+  pair: KeyAgreement.KeyPair<GroupAlgorithm>,
+  key: Uint8Array,
+): Client => ({
+  group,
+  key,
+  secret: Effect.fnUntraced(function* (serverShare) {
+    const agreement = yield* KeyAgreement.KeyAgreement;
+    const peer = yield* KeyAgreement.publicKey(algorithmFor(group), serverShare);
+    return yield* agreement.deriveSharedSecret(pair.privateKey, peer);
+  }),
+});
 
 /** A fresh client key share for `group`. */
 export const makeClient = Effect.fnUntraced(function* (group: Group) {
   const agreement = yield* KeyAgreement.KeyAgreement;
   const pair = yield* agreement.generateKeyPair(algorithmFor(group));
-  return { group, pair, key: yield* KeyAgreement.toBytes(pair.publicKey) };
+  return classicalClient(group, pair, yield* KeyAgreement.toBytes(pair.publicKey));
+});
+
+/** A client share for X25519MLKEM768, and the parts it is built from. */
+export interface HybridClient extends Client {
+  readonly group: typeof X25519MLKEM768;
+  /** The ML-KEM-768 encapsulation key, which starts the share (RFC 10024 §4.1). */
+  readonly encapsulationKey: Uint8Array;
+  /** The X25519 public key, which ends the share. */
+  readonly x25519: Uint8Array;
+}
+
+/**
+ * A fresh client share for X25519MLKEM768.
+ *
+ * The share is the ML-KEM-768 encapsulation key, then the X25519 public key, and the secret it
+ * implies is the ML-KEM secret, then the X25519 secret (RFC 10024 §§4.1, 4.3).
+ */
+export const makeHybridClient = Effect.fnUntraced(function* () {
+  const kem = yield* makeMlKemClient();
+  const agreement = yield* KeyAgreement.KeyAgreement;
+  const pair = yield* agreement.generateKeyPair(KeyAgreement.x25519);
+  const classical = yield* KeyAgreement.toBytes(pair.publicKey);
+  return {
+    group: X25519MLKEM768,
+    encapsulationKey: kem.encapsulationKey,
+    x25519: classical,
+    key: Bytes.concat([kem.encapsulationKey, classical]),
+    secret: Effect.fnUntraced(function* (serverShare) {
+      const sharedKey = yield* kem.decapsulate(serverShare.subarray(0, CIPHERTEXT_LENGTH));
+      const peer = yield* KeyAgreement.publicKey(
+        KeyAgreement.x25519,
+        serverShare.subarray(CIPHERTEXT_LENGTH),
+      );
+      return Bytes.concat([sharedKey, yield* agreement.deriveSharedSecret(pair.privateKey, peer)]);
+    }),
+  } satisfies HybridClient;
 });
 
 /** The ClientHello that offers the client's key share, and answers a HelloRetryRequest for it. */
@@ -101,17 +163,12 @@ export interface Flight {
  * or after a retry, message_hash, the HelloRetryRequest and the second ClientHello.
  */
 export const clientProof = Effect.fnUntraced(function* (
-  { pair }: Client,
+  client: Client,
   flight: Flight,
   before: readonly Uint8Array[],
 ) {
-  const agreement = yield* KeyAgreement.KeyAgreement;
   const { schedule } = suiteFor(flight.cipherSuite);
-  const peer = yield* KeyAgreement.publicKey(
-    pair.publicKey.algorithm,
-    flight.initial.slice(SERVER_SHARE_OFFSET),
-  );
-  const shared = yield* agreement.deriveSharedSecret(pair.privateKey, peer);
+  const shared = yield* client.secret(flight.initial.slice(SERVER_SHARE_OFFSET));
   const keys = yield* schedule.handshakeKeys(
     shared,
     yield* schedule.hash(...before, flight.initial),

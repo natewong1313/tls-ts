@@ -11,12 +11,13 @@ import {
   type CipherSuite,
   ExtensionType,
   LEGACY_VERSION,
+  type NamedGroup,
   NULL_COMPRESSION,
   TLS_1_3,
 } from "../wire/codes";
 import { type Field, TlsReader } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
-import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { groupsFor, type SupportedGroup } from "./named-group";
 import { type PskOffer, type PskRequest, readOfferedPsks } from "./pre-shared-key";
 import { suiteFor, type SuiteSchedule } from "./schedule";
 import { readServerName, ServerNameOffer } from "./server-name";
@@ -27,6 +28,8 @@ export interface ServerPreferences {
   readonly protocols: readonly Uint8Array[];
   /** Cipher suites in server preference order. */
   readonly cipherSuites: readonly CipherSuite[];
+  /** Named groups in server preference order (RFC 8446 §4.2.7). */
+  readonly namedGroups: readonly NamedGroup[];
   /** What the server can sign with, in server preference order. */
   readonly credentials: readonly { readonly signatureScheme: number }[];
   /** The credential positions that serve each hostname, when the configuration is named. */
@@ -35,7 +38,7 @@ export interface ServerPreferences {
 
 /** The key share the server chose from the client's. */
 export interface ClientShare {
-  readonly group: NamedGroup;
+  readonly group: SupportedGroup;
   readonly key: Uint8Array;
 }
 
@@ -59,7 +62,7 @@ export interface ReadyFields extends PskRequest {
 /** What the server has from a ClientHello it needs a retry to answer. */
 export interface RetryFields {
   /** The group to ask for: a group both endpoints support, which the client did not share. */
-  readonly group: NamedGroup;
+  readonly group: SupportedGroup;
   /** The negotiated suite, which the HelloRetryRequest and the retried ClientHello must keep. */
   readonly suite: SuiteSchedule;
   /** The client's encoded transport parameters, from the first ClientHello. */
@@ -361,14 +364,14 @@ export const readOffer = (
     };
   });
 
-/** Checks that a share has the encoding of its group (RFC 8446 §4.2.8.2). */
+/** Checks that a share has the encoding of its group (RFC 8446 §4.2.8.2, RFC 10024 §4.1). */
 export const shareFor = (
-  group: NamedGroup,
+  group: SupportedGroup,
   key: Uint8Array,
 ): Result.Result<ClientShare, TlsAlert> =>
   group.isShare(key)
     ? Result.succeed({ group, key })
-    : illegal(`Malformed ${group.algorithm.name} key share.`);
+    : illegal(`Malformed key share for group ${group.id}.`);
 
 /** Chooses between the shares a ClientHello carries and asking for another. */
 const choose = (
@@ -384,8 +387,9 @@ const choose = (
     psk,
     credential,
   }: HelloOffer,
+  namedGroups: readonly SupportedGroup[],
 ): Result.Result<Opening, HandshakeError> => {
-  for (const group of NAMED_GROUPS) {
+  for (const group of namedGroups) {
     const key = shares.get(group.id);
     if (key !== undefined) {
       return Result.map(shareFor(group, key), (share) =>
@@ -402,7 +406,7 @@ const choose = (
       );
     }
   }
-  const group = NAMED_GROUPS.find(({ id }) => groups.includes(id));
+  const group = namedGroups.find(({ id }) => groups.includes(id));
   return group === undefined
     ? refuse(Alert.HandshakeFailure, "No shared group.")
     : Result.succeed(Opening.Retry({ group, suite, transportParameters, hello, credential }));
@@ -420,5 +424,6 @@ export const parseOpening = (
 ): Result.Result<Opening, HandshakeError> =>
   Result.gen(function* () {
     const hello = yield* readClientHello(message);
-    return yield* choose(hello, yield* readOffer(message, hello, preferences));
+    const offer = yield* readOffer(message, hello, preferences);
+    return yield* choose(hello, offer, groupsFor(preferences.namedGroups));
   });

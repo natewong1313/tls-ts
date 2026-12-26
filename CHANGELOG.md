@@ -7,6 +7,9 @@ publish means.
 
 ## Unreleased
 
+- `namedGroups` opts a server into X25519MLKEM768 (RFC 10024), beside `cipherSuites` and in server
+  preference order. It is off by default, and `makeServerIdentity` fails with `InvalidServerIdentity` on
+  a runtime without ML-KEM-768 instead of downgrading. Both SDKs export the group codes as `NamedGroup`.
 - **Breaking, Effect API:** `accept`, `AcceptError`, `ClientOpening` and `ServerFlight` are removed. Use
   `createServerConnection`: pass each message to `read` and take the events from `output`.
 - A connection issues resumption tickets after the client Finished when the caller passes

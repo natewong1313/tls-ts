@@ -204,7 +204,7 @@ const fullHandshake = Effect.fnUntraced(function* (
   const proof = yield* pskProof({
     hash: hashOf(suite),
     psk: Option.none(),
-    pair: side.pair,
+    client: side,
     serverShare: readServerHello(flight.initial).keyShare,
     before: [first],
     initial: flight.initial,
@@ -261,7 +261,7 @@ const checkResumed = Effect.fnUntraced(function* (
   const proof = yield* pskProof({
     hash,
     psk: Option.some(psk),
-    pair: side.pair,
+    client: side,
     serverShare: serverHello.keyShare,
     before: [...before, second.message],
     initial: flight.initial,
@@ -523,7 +523,7 @@ for (const kind of FALLBACKS) {
       const proof = yield* pskProof({
         hash: kind === "another suite" ? "SHA-384" : hash,
         psk: Option.none(),
-        pair: side.pair,
+        client: side,
         serverShare: readServerHello(flight.initial).keyShare,
         before: [second.message],
         initial: flight.initial,

@@ -1,10 +1,17 @@
 import { Array as Arr, Effect, Option, Result } from "effect";
 import { type CryptoError, Digest, Signature } from "effect/crypto";
 import { InvalidServerIdentity } from "../errors";
-import { CipherSuite, HandshakeType, SUPPORTED_CIPHER_SUITES } from "../wire/codes";
+import {
+  CipherSuite,
+  HandshakeType,
+  NamedGroup,
+  SUPPORTED_CIPHER_SUITES,
+  SUPPORTED_NAMED_GROUPS,
+} from "../wire/codes";
 import { join, message, snapshot, u16, vector } from "../wire/writer";
 import { validateCredentials } from "./credentials";
 import { normalizeHostname } from "./hostname";
+import { ENCAPSULATION_KEY_LENGTH, Kem } from "./kem";
 import { SIGNATURE_SCHEMES, type ServerKeyAlgorithm } from "./signature-scheme";
 
 /** One certificate chain and the key that signs with it. */
@@ -33,6 +40,13 @@ interface ServerPreferences {
    * Omit it for TLS_AES_128_GCM_SHA256 alone. Each entry must be a `CipherSuite` code.
    */
   readonly cipherSuites?: readonly CipherSuite[];
+  /**
+   * The named groups to negotiate, in server preference order.
+   *
+   * Omit it for X25519, then secp256r1. Each entry must be a `NamedGroup` code, and
+   * X25519MLKEM768 needs a runtime with ML-KEM-768.
+   */
+  readonly namedGroups?: readonly NamedGroup[];
 }
 
 /** What a caller chooses about a server with one certificate chain. */
@@ -78,6 +92,8 @@ export interface SigningIdentity {
   readonly protocols: readonly Uint8Array[];
   /** Cipher suites in server preference order, each one this server can run. */
   readonly cipherSuites: readonly CipherSuite[];
+  /** Named groups in server preference order, each one this server can run. */
+  readonly namedGroups: readonly NamedGroup[];
   /** At least one credential, in server preference order. */
   readonly credentials: readonly [ServerCredential, ...ServerCredential[]];
   /** The credential positions that serve each hostname, when the configuration is named. */
@@ -113,6 +129,9 @@ export const credentialAt = (identity: SigningIdentity, index: number): ServerCr
 /** What a configuration without a `cipherSuites` list negotiates (RFC 8446 §9.1). */
 const DEFAULT_CIPHER_SUITES: readonly CipherSuite[] = [CipherSuite.Aes128GcmSha256];
 
+/** What a configuration without a `namedGroups` list negotiates. */
+const DEFAULT_NAMED_GROUPS: readonly NamedGroup[] = [NamedGroup.X25519, NamedGroup.SecP256r1];
+
 const MIN_RSA_BITS = 2048;
 
 const isServable = (algorithm: ServerKeyAlgorithm) =>
@@ -124,20 +143,49 @@ const isServable = (algorithm: ServerKeyAlgorithm) =>
 const invalid = (reason: string) =>
   new InvalidServerIdentity({ message: `Cannot serve this identity: ${reason}` });
 
-/** The suites a configuration negotiates, copied and checked against the ones this server can run. */
-const configuredSuites = (codes: readonly number[] | undefined) => {
-  const suites: CipherSuite[] = [];
-  for (const code of codes ?? DEFAULT_CIPHER_SUITES) {
-    const suite = SUPPORTED_CIPHER_SUITES.find((candidate) => candidate === code);
-    if (suite === undefined) {
-      return Result.fail(invalid(`it cannot serve cipher suite ${code}.`));
-    }
-    suites.push(suite);
+/** The codes a configuration names, copied and checked against the ones this server can run. */
+const configuredCodes = <A extends number>(
+  codes: readonly number[] | undefined,
+  supported: readonly A[],
+  fallback: readonly A[],
+  kind: string,
+) => {
+  const chosen: A[] = [];
+  for (const code of codes ?? fallback) {
+    const match = supported.find((candidate) => candidate === code);
+    if (match === undefined) return Result.fail(invalid(`it cannot serve ${kind} ${code}.`));
+    chosen.push(match);
   }
-  return suites.length === 0
-    ? Result.fail(invalid("it needs at least one cipher suite."))
-    : Result.succeed<readonly CipherSuite[]>(suites);
+  return chosen.length === 0
+    ? Result.fail(invalid(`it needs at least one ${kind}.`))
+    : Result.succeed<readonly A[]>(chosen);
 };
+
+const configuredSuites = (codes: readonly number[] | undefined) =>
+  configuredCodes(codes, SUPPORTED_CIPHER_SUITES, DEFAULT_CIPHER_SUITES, "cipher suite");
+
+const configuredGroups = (codes: readonly number[] | undefined) =>
+  configuredCodes(codes, SUPPORTED_NAMED_GROUPS, DEFAULT_NAMED_GROUPS, "group");
+
+/**
+ * Fails when a configured group needs ML-KEM-768 and the runtime cannot encapsulate with it.
+ *
+ * A key of zeros is a valid encapsulation key, so the probe asks the runtime and needs no key
+ * generation. It runs only for a configuration that names the hybrid group.
+ */
+const checkMlKem = (groups: readonly NamedGroup[]) =>
+  groups.includes(NamedGroup.X25519MlKem768)
+    ? Kem.use((kem) => kem.encapsulate(new Uint8Array(ENCAPSULATION_KEY_LENGTH))).pipe(
+        Effect.catchTag("CryptoError", () =>
+          Effect.fail(
+            invalid(
+              `group ${NamedGroup.X25519MlKem768} needs ML-KEM-768, which this runtime does not provide.`,
+            ),
+          ),
+        ),
+        Effect.asVoid,
+      )
+    : Effect.void;
 
 const encodeCertificate = (chain: readonly Uint8Array[]) => {
   const requestContext = vector(1);
@@ -222,8 +270,8 @@ const makeCredential = Effect.fnUntraced(function* ({
  * A caller gives one credential pair, a nonempty list in server order, or a nonempty list bound to
  * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
  * client offers. A named list requires server_name and selects only among the credentials bound to
- * the hostname it carries. Credentials, hostnames, ALPN names or cipher suites it cannot serve fail
- * with `InvalidServerIdentity`.
+ * the hostname it carries. Credentials, hostnames, ALPN names, cipher suites or named groups it
+ * cannot serve fail with `InvalidServerIdentity`.
  */
 export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* (
   options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
@@ -238,8 +286,11 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
     return yield* invalid("it needs at least one protocol, each 1 to 255 bytes.");
   }
   const suites = configuredSuites(options.cipherSuites);
+  const groups = configuredGroups(options.namedGroups);
   const hosts = yield* Effect.fromResult(hostIndex(configured));
   const cipherSuites = yield* Effect.fromResult(suites);
+  const namedGroups = yield* Effect.fromResult(groups);
+  yield* checkMlKem(namedGroups);
   for (const { privateKey, certificateChain } of credentials) {
     if (!isServable(privateKey.algorithm)) {
       return yield* invalid("RSA needs SHA-256, a 32-byte salt and at least 2048 bits.");
@@ -256,6 +307,7 @@ export const makeServerIdentity = Effect.fn("Tls.makeServerIdentity")(function* 
   const signing: SigningIdentity = {
     protocols: names,
     cipherSuites,
+    namedGroups,
     credentials: checked,
     hosts,
   };

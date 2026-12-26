@@ -9,6 +9,7 @@ export {
   InvalidSessionTickets,
   makeServerIdentity,
   makeSessionTickets,
+  NamedGroup,
   QuicProtocolViolation,
   type ServerConnection,
   type ServerConnectionOptions,
