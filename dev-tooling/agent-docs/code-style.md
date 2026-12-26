@@ -122,7 +122,7 @@ normalization, a regressed edge case. A test that restates a declared constraint
 declaration does not already say.
 
 Every parse rule gets a property suite against an encoder written separately from the parser
-(`src/testing/client-hello.ts`), and `checkProperty` fails when a `mustReach` case never occurs.
+(`packages/core/src/testing/client-hello.ts`), and `checkProperty` fails when a `mustReach` case never occurs.
 Enumerate a finite domain completely rather than sampling it.
 
 Derive fixture types from the implementation under test, so a contract change breaks the fixture at

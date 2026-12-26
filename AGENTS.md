@@ -6,6 +6,8 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 ## Start here
 
+- Leave the top-level `docs/` directory untouched unless the user explicitly requests work in it.
+
 - Apply [code style](dev-tooling/agent-docs/code-style.md) to every TypeScript change. It carries the
   type, Effect, error, and test rules; read it before adding a module, an error, or a capability.
 - Read [comments](dev-tooling/agent-docs/comments.md) before writing or changing a comment. Comments do
@@ -29,20 +31,22 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 
 | Change                                       | Files                                      |
 | -------------------------------------------- | ------------------------------------------ |
-| Handshake framing, `TlsReader`, byte writers | `src/wire.ts`                              |
-| ClientHello parsing, extension selection     | `src/hello.ts`                             |
-| Key schedule, transcript hash, Finished MAC  | `src/schedule.ts`                          |
-| Server flight assembly, `accept`, `finish`   | `src/accept.ts`                            |
-| Certificate chain, CertificateVerify signing | `src/server-identity.ts`                   |
-| Startup credential checks                    | `src/credentials.ts`                       |
-| Alerts, QUIC protocol violations             | `src/errors.ts`                            |
-| One client Finished                          | `src/gate.ts`                              |
-| Signature schemes                            | `src/signature-scheme.ts`                  |
-| Named groups and key shares                  | `src/named-group.ts`                       |
-| Cryptography layer                           | `src/tls-layer.ts`                         |
-| What a caller may import                     | `src/index.ts`                             |
-| Test fixtures, independent encoders          | `src/testing/`                             |
-| Property generators, `checkProperty`         | `src/testing/arbitraries.ts`               |
+| Handshake framing, `TlsReader`, byte writers | `packages/core/src/wire.ts`                |
+| ClientHello parsing, extension selection     | `packages/core/src/hello.ts`               |
+| Key schedule, transcript hash, Finished MAC  | `packages/core/src/schedule.ts`            |
+| Server flight assembly, `accept`, `finish`   | `packages/core/src/accept.ts`              |
+| Certificate chain, CertificateVerify signing | `packages/core/src/server-identity.ts`     |
+| Startup credential checks                    | `packages/core/src/credentials.ts`         |
+| Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`              |
+| One client Finished                          | `packages/core/src/gate.ts`                |
+| Signature schemes                            | `packages/core/src/signature-scheme.ts`    |
+| Named groups and key shares                  | `packages/core/src/named-group.ts`         |
+| Cryptography layer                           | `packages/core/src/tls-layer.ts`           |
+| What a caller may import                     | `packages/core/src/index.ts`               |
+| Test fixtures, independent encoders          | `packages/core/src/testing/`               |
+| Property generators, `checkProperty`         | `packages/core/src/testing/arbitraries.ts` |
+| Root forwarding barrel, for now              | `src/index.ts`                             |
+| The private handshake package                | `packages/core/package.json`               |
 | What works, and what does not                | `docs/progress.md`                         |
 | Comparison with rustls                       | `docs/comparison.md`                       |
 | Upstream repositories and RFCs to read       | `dev-tooling/reference-repos/` (fetched)   |

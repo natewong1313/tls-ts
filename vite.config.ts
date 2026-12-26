@@ -61,7 +61,7 @@ export default defineConfig({
   /**
    * The published package is `dist/`, built by `vp pack` (tsdown) into `npm run build`.
    *
-   * `src/` imports without file extensions, which Node cannot resolve, so the build is what makes the
+   * Source imports without file extensions, which Node cannot resolve, so the build is what makes the
    * package importable at all. `deps.neverBundle` keeps `effect` and both `@peculiar` packages
    * external: a bundled `effect` would give the consumer a second `Layer` and `Service` identity.
    * `platform: "neutral"` because the handshake uses Web APIs only, so the same build serves Node
