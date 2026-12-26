@@ -15,7 +15,15 @@ import {
   X25519,
   X25519MLKEM768,
 } from "../../core/src/testing/client";
-import { h2, h3 } from "../../core/src/testing/client-hello";
+import { h2, h3, frame } from "../../core/src/testing/client-hello";
+import {
+  clientAuthFlight,
+  clientCredentials,
+  clientFlightProof,
+  type ClientCredentials,
+  hashOf,
+  readCertificateRequest,
+} from "../../core/src/testing/client-auth";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
 import { decodeTicket } from "../../core/src/testing/session-ticket";
 import {
@@ -38,8 +46,10 @@ import {
   tlsLayer,
 } from "../../effect-sdk/src/index";
 import {
+  type ClientCertificateVerdict,
   type ConnectionEvent as NativeEvent,
   createServerConnection as createNativeConnection,
+  CipherSuite,
   InvalidServerIdentity,
   makeServerIdentity as makeNativeIdentity,
   makeSessionTickets as makeNativeTickets,
@@ -587,4 +597,214 @@ it("resumes a session with no certificate flight in both SDKs", async () => {
   expect(native.types).toEqual([8, 20]);
   expect(native.tickets).toEqual([TICKET_LIFETIME, TICKET_LIFETIME]);
   expect(native).toEqual(effect);
+});
+
+/** The value of either SDK's secret type, so both can be compared. */
+const secretValue = (secret: Secret<Uint8Array> | Redacted.Redacted<Uint8Array>) =>
+  secret instanceof Secret ? secret.value() : Redacted.value(secret);
+
+/** Either SDK's certificate chain, whichever way it says a value is absent. */
+const chainValue = (value: unknown): unknown =>
+  Option.isOption(value) ? Option.getOrUndefined(value) : value;
+
+/** One SDK's client-authenticated handshake, reduced to the parts both SDKs must report the same. */
+const authenticatedIn = async (
+  session: Session,
+  setup: Fixture,
+  credentials: ClientCredentials,
+) => {
+  const suite = CipherSuite.Aes128GcmSha256;
+  const hash = hashOf(suite);
+  const first = hello([X25519], [[X25519, setup.client.key]], undefined, [suite]);
+  await session.read(first);
+  const flight = lastFlight(await session.output());
+  const before = [first];
+  const proof = await Effect.runPromise(
+    clientFlightProof({
+      hash,
+      client: setup.client,
+      before,
+      initial: flight.initial,
+      handshake: flight.handshake,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const last = await Effect.runPromise(
+    clientAuthFlight({
+      hash,
+      client: setup.client,
+      before,
+      initial: flight.initial,
+      handshake: flight.handshake,
+      credentials,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  await session.read(last.certificate);
+  const afterCertificate = (await session.output()).length;
+  await session.read(last.certificateVerify);
+  const afterVerify = (await session.output()).length;
+  await session.read(last.finished);
+  const complete = onlyComplete(await session.output());
+  expect(secretValue(complete.clientApplicationSecret)).toEqual(proof.application.client);
+  const body = messages(flight.handshake);
+  return {
+    types: body.map(({ type }) => type),
+    request: readCertificateRequest(frame(13, [...body[1].body])),
+    afterCertificate,
+    afterVerify,
+    chain: chainValue(complete.clientCertificateChain),
+    resumed: flight.resumed,
+    tickets: complete.sessionTickets.length,
+  };
+};
+
+/** A native session that asks for a client certificate. */
+const nativeAuthSession = async (
+  setup: Fixture,
+  verify: (
+    chain: readonly Uint8Array[],
+  ) => ClientCertificateVerdict | Promise<ClientCertificateVerdict>,
+  required: boolean,
+): Promise<Session> => {
+  const identity = await makeNativeIdentity({
+    certificateChain: setup.credentials.certificateChain,
+    privateKey: setup.cryptoKey,
+    protocols: protocols(),
+  });
+  const connection = createNativeConnection(identity, SERVER_PARAMETERS.slice(), {
+    clientAuthentication: { verify, required },
+  });
+  return { read: (message) => connection.read(message), output: async () => connection.output() };
+};
+
+/** An Effect session that asks for a client certificate. */
+const effectAuthSession = async (
+  setup: Fixture,
+  verify: (
+    chain: readonly Uint8Array[],
+  ) => ClientCertificateVerdict | Promise<ClientCertificateVerdict>,
+  required: boolean,
+): Promise<Session> => {
+  const identity = await Effect.runPromise(
+    makeEffectIdentity({
+      certificateChain: setup.credentials.certificateChain,
+      privateKey: setup.credentials.privateKey,
+      protocols: protocols(),
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const connection = createEffectConnection(identity, SERVER_PARAMETERS.slice(), {
+    clientAuthentication: {
+      verify: (chain) => Effect.promise(async () => verify(chain)),
+      required,
+    },
+  });
+  return {
+    read: (message) => Effect.runPromise(connection.read(message).pipe(Effect.provide(tlsLayer))),
+    output: () => Effect.runPromise(connection.output),
+  };
+};
+
+const clientCertificate = () =>
+  Effect.runPromise(clientCredentials("P-256").pipe(Effect.provide(tlsLayer)));
+
+it("authenticates a client certificate in both SDKs", async () => {
+  const setup = await fixture();
+  const credentials = await clientCertificate();
+  const verify = async () => "trusted" as const;
+  const native = await authenticatedIn(
+    await nativeAuthSession(setup, verify, true),
+    setup,
+    credentials,
+  );
+  const effect = await authenticatedIn(
+    await effectAuthSession(setup, verify, true),
+    setup,
+    credentials,
+  );
+  expect(native.types).toEqual([8, 13, 11, 15, 20]);
+  expect(native.request.schemes).toEqual([0x0403, 0x0807, 0x0804]);
+  expect(native.afterCertificate).toBe(0);
+  expect(native.afterVerify).toBe(0);
+  expect(native.chain).toEqual(credentials.chain);
+  expect(native.resumed).toBe(false);
+  expect(native.tickets).toBe(0);
+  expect(native).toEqual(effect);
+});
+
+it("reports the same rejection alert for a client certificate in both SDKs", async () => {
+  const setup = await fixture();
+  const credentials = await clientCertificate();
+  const verify = async () => "unknown_ca" as const;
+  const drive = async (session: Session) => {
+    const suite = CipherSuite.Aes128GcmSha256;
+    const hash = hashOf(suite);
+    const first = hello([X25519], [[X25519, setup.client.key]], undefined, [suite]);
+    await session.read(first);
+    const flight = lastFlight(await session.output());
+    const last = await Effect.runPromise(
+      clientAuthFlight({
+        hash,
+        client: setup.client,
+        before: [first],
+        initial: flight.initial,
+        handshake: flight.handshake,
+        credentials,
+      }).pipe(Effect.provide(tlsLayer)),
+    );
+    await session.read(last.certificate);
+    const error = await raised(() => session.read(last.certificateVerify));
+    return { failure: failureOf(error), pending: (await session.output()).length };
+  };
+  const native = await drive(await nativeAuthSession(setup, verify, true));
+  const effect = await drive(await effectAuthSession(setup, verify, true));
+  expect(native.failure).toEqual({
+    name: "TlsAlert",
+    description: Option.some(48),
+    message: "The client certificate was rejected: unknown_ca.",
+  });
+  expect(native).toEqual(effect);
+});
+
+it("fails a native verifier that throws, rejects or returns no verdict with internal_error", async () => {
+  const setup = await fixture();
+  const credentials = await clientCertificate();
+  // oxlint-disable-next-line typescript/consistent-type-assertions, typescript/no-unsafe-type-assertion -- An untyped JavaScript verifier can return anything.
+  const anything = (() => undefined) as unknown as (
+    chain: readonly Uint8Array[],
+  ) => ClientCertificateVerdict;
+  const verifiers = [
+    () => {
+      throw new Error("the verifier threw");
+    },
+    async () => {
+      throw new Error("the verifier rejected");
+    },
+    anything,
+  ];
+  for (const verify of verifiers) {
+    const session = await nativeAuthSession(setup, verify, true);
+    const suite = CipherSuite.Aes128GcmSha256;
+    const first = hello([X25519], [[X25519, setup.client.key]], undefined, [suite]);
+    await session.read(first);
+    const flight = lastFlight(await session.output());
+    const last = await Effect.runPromise(
+      clientAuthFlight({
+        hash: hashOf(suite),
+        client: setup.client,
+        before: [first],
+        initial: flight.initial,
+        handshake: flight.handshake,
+        credentials,
+      }).pipe(Effect.provide(tlsLayer)),
+    );
+    await session.read(last.certificate);
+    const error = await raised(() => session.read(last.certificateVerify));
+    const failure = failureOf(error);
+    expect(failure.name).toBe("TlsAlert");
+    expect(failure.description).toEqual(Option.some(80));
+    expect(failure.message).not.toContain("the verifier");
+    expect(failureOf(await raised(() => session.read(last.finished))).message).toBe(
+      "The handshake has already failed.",
+    );
+    expect((await session.output()).length).toBe(0);
+  }
 });

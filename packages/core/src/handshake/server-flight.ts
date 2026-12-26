@@ -1,7 +1,8 @@
-import { Effect, Option, Redacted, Result } from "effect";
+import { Data, Effect, Option, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
+import type { ClientCertificate } from "../identity/client-certificate";
 import { Kem } from "../identity/kem";
 import {
   credentialAt,
@@ -17,6 +18,7 @@ import {
   TLS_1_3,
 } from "../wire/codes";
 import { extension, join, message, snapshot, u16, vector } from "../wire/writer";
+import { certificateRequest, type ClientAuthentication } from "./client-auth";
 import type { Hybrid, SupportedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
 import type { KeySchedule, TrafficSecrets } from "./schedule";
@@ -66,7 +68,66 @@ export interface PendingFinished {
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
   /** Issues the tickets the client Finished unlocks, when this connection issues any. */
   readonly issueTickets: Option.Option<TicketIssuer>;
+  /** The client's authenticated DER chain, which only `Complete` reports. */
+  readonly clientCertificateChain: Option.Option<readonly Uint8Array[]>;
 }
+
+/** What the server keeps until the client's Certificate arrives. */
+export interface PendingClientCertificate {
+  /** The transcript through the server Finished. */
+  readonly transcript: Uint8Array;
+  /** The suite's schedule, which hashes the transcript the client's messages extend. */
+  readonly schedule: KeySchedule;
+  /** The client handshake traffic secret the deferred Finished verifier is built from. */
+  readonly clientHandshakeSecret: Redacted.Redacted<Uint8Array>;
+  /** Bytes in the verify_data the schedule's hash produces (RFC 8446 §4.4.4). */
+  readonly verifyDataLength: number;
+  /** Protects 1-RTT packets the client sends, and is released only once the client Finished verifies. */
+  readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
+  /** What the caller checks, and whether a client may decline. */
+  readonly authentication: ClientAuthentication;
+}
+
+/** What the server keeps between the client's Certificate and its CertificateVerify. */
+export interface PendingClientVerify {
+  readonly pending: PendingClientCertificate;
+  /** The chain and leaf key the client Certificate carried. */
+  readonly certificate: ClientCertificate;
+  /** The transcript through the client Certificate. */
+  readonly transcript: Uint8Array;
+}
+
+/** What the server keeps after sending its flight, until the client's next message. */
+export type Pending = Data.TaggedEnum<{
+  Finished: PendingFinished;
+  ClientCertificate: PendingClientCertificate;
+}>;
+
+/** Constructs and matches the pending states, as `Pending.$match(pending, { ... })`. */
+export const Pending = Data.taggedEnum<Pending>();
+
+/**
+ * Builds the check of the client's Finished over the messages its certificate exchange added.
+ *
+ * A client-authenticated handshake issues no ticket: a resumed handshake carries no client
+ * Certificate, so a ticket would let a later connection skip the check (RFC 8446 §4.4).
+ */
+export const pendingFinished = Effect.fnUntraced(function* (
+  pending: PendingClientCertificate,
+  transcript: Uint8Array,
+  clientCertificateChain: Option.Option<readonly Uint8Array[]>,
+) {
+  return {
+    verify: yield* pending.schedule.clientVerifier(
+      Redacted.value(pending.clientHandshakeSecret),
+      yield* pending.schedule.hash(transcript),
+    ),
+    verifyDataLength: pending.verifyDataLength,
+    clientApplicationSecret: pending.clientApplicationSecret,
+    issueTickets: Option.none(),
+    clientCertificateChain,
+  } satisfies PendingFinished;
+});
 
 const encryptedExtensions = (
   protocol: Uint8Array,
@@ -236,13 +297,15 @@ const acknowledgedName = (offer: ReadyFields, resumption: Option.Option<Resumpti
   });
 
 /**
- * Builds the server's flight for a ClientHello that needs no retry, and the check of its answer.
+ * Builds the server's flight for a ClientHello that needs no retry, and what it keeps of the client.
  *
  * @param transcript - The handshake messages before the ServerHello: the ClientHello, or the
  * messages that replace it after a HelloRetryRequest (RFC 8446 §4.4.1).
  * @param tickets - The caller's ticket configuration, which the flight keeps only when it will
  * issue tickets.
  * @param resumption - The PSK this flight resumes, which replaces the certificate it would sign with.
+ * @param clientAuthentication - The check of a client certificate, when the caller asks for one. A
+ * resumed handshake carries no CertificateRequest (RFC 8446 §4.3.2).
  */
 export const buildFlight = Effect.fnUntraced(function* (
   identity: SigningIdentity,
@@ -251,6 +314,7 @@ export const buildFlight = Effect.fnUntraced(function* (
   transcript: Uint8Array,
   tickets: Option.Option<SessionTickets>,
   resumption: Option.Option<Resumption>,
+  clientAuthentication: Option.Option<ClientAuthentication>,
 ) {
   const schedule = offer.suite.schedule;
   const extensions = encryptedExtensions(
@@ -258,6 +322,14 @@ export const buildFlight = Effect.fnUntraced(function* (
     transportParameters,
     acknowledgedName(offer, resumption),
   );
+  const request = Option.map(
+    Option.isSome(resumption) ? Option.none<ClientAuthentication>() : clientAuthentication,
+    (authentication) => ({ authentication, message: certificateRequest() }),
+  );
+  const prefix = Option.match(request, {
+    onNone: () => extensions,
+    onSome: ({ message }) => join(extensions, message),
+  });
   const { publicKey, shared } = yield* agreeOnSecret(offer.share);
   const initial = yield* serverHello(
     offer.share.group,
@@ -280,12 +352,13 @@ export const buildFlight = Effect.fnUntraced(function* (
           schedule,
           keys.handshake.server,
           hellos,
-          extensions,
+          prefix,
         ),
       ),
-    onSome: () => finish(schedule, keys.handshake.server, hellos, extensions),
+    onSome: () => finish(schedule, keys.handshake.server, hellos, prefix),
   });
-  const transcriptHash = yield* schedule.hash(hellos, handshake);
+  const sent = join(hellos, handshake);
+  const transcriptHash = yield* schedule.hash(sent);
   const application = yield* keys.application(transcriptHash);
 
   const flight: ServerFlight = {
@@ -298,22 +371,39 @@ export const buildFlight = Effect.fnUntraced(function* (
     serverApplicationSecret: Redacted.make(application.server),
     resumed: Option.isSome(resumption),
   };
-  const pending: PendingFinished = {
-    verify: yield* schedule.clientVerifier(keys.handshake.client, transcriptHash),
-    verifyDataLength: schedule.digestLength,
-    clientApplicationSecret: Redacted.make(application.client),
-    issueTickets: Option.map(ticketsToIssue(offer, tickets), (config) =>
-      ticketIssuer(
-        config,
-        {
-          suite: offer.suite,
-          serverName: offer.serverName,
-          masterSecret: keys.resumptionMasterSecret,
-          transcript: join(hellos, handshake),
-        },
-        resumption,
+  const pending = yield* Option.match(request, {
+    onNone: () =>
+      Effect.map(schedule.clientVerifier(keys.handshake.client, transcriptHash), (verify) =>
+        Pending.Finished({
+          verify,
+          verifyDataLength: schedule.digestLength,
+          clientApplicationSecret: Redacted.make(application.client),
+          issueTickets: Option.map(ticketsToIssue(offer, tickets), (config) =>
+            ticketIssuer(
+              config,
+              {
+                suite: offer.suite,
+                serverName: offer.serverName,
+                masterSecret: keys.resumptionMasterSecret,
+                transcript: sent,
+              },
+              resumption,
+            ),
+          ),
+          clientCertificateChain: Option.none(),
+        }),
       ),
-    ),
-  };
+    onSome: ({ authentication }) =>
+      Effect.succeed(
+        Pending.ClientCertificate({
+          transcript: sent,
+          schedule,
+          clientHandshakeSecret: Redacted.make(keys.handshake.client),
+          verifyDataLength: schedule.digestLength,
+          clientApplicationSecret: Redacted.make(application.client),
+          authentication,
+        }),
+      ),
+  });
   return { flight, pending };
 });

@@ -12,6 +12,96 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## Whether a server asks a client for a certificate, and who decides trust (2026-12-26)
+
+**Decision:** An optional `clientAuthentication` connection option, `{ verify, required? }`, with
+`required` defaulting to `true`. The package checks the message structure, that every certificate is
+one DER X.509 v3 value, the leaf's usage and key, and that the client holds the key. `verify` decides
+trust and receives the chain only after possession is proved. There is no built-in trust store and no
+path building.
+**Why:** RFC 8446 §4.3.2 lets a server request a certificate, §4.4.2.4 leaves chain validation to the
+application, and RFC 9001 §4.4 permits client authentication in the handshake but forbids
+post-handshake authentication in QUIC. rustls also delegates trust to a verifier
+(`rustls/src/server/tls13.rs:894`, `rustls/src/verify.rs:60`). Supervisor, delegated by the user.
+**Rejected:** a built-in trust store or path builder, which would need names, dates, revocation and a
+root list this package has no I/O to read; and post-handshake authentication, which RFC 9001 §4.4
+forbids.
+
+## When the caller's verifier runs relative to CertificateVerify (2026-12-26)
+
+**Decision:** After the client's CertificateVerify verifies.
+**Why:** RFC 8446 §4.4.3 makes CertificateVerify the proof that the client holds the leaf key, and a
+caller should never act on a chain the client has not proved it holds. rustls runs its identity
+verifier before CertificateVerify (`rustls/src/server/tls13.rs:1260`, `:1318`), so this is a deliberate
+difference. Supervisor, delegated by the user.
+**Rejected:** rustls's order, which lets path building run before possession is proved.
+
+## What CertificateRequest carries (2026-12-26)
+
+**Decision:** An empty certificate_request_context and one extension, signature_algorithms, listing
+ecdsa_secp256r1_sha256, ed25519 and rsa_pss_rsae_sha256 in that order. No certificate_authorities or
+other extensions.
+**Why:** RFC 8446 §4.3.2 requires signature_algorithms and a zero-length context outside post-handshake
+authentication; the other extensions are optional. The list is the schemes this server verifies, in
+its preference order. rustls sends its verifier's schemes and adds authority_names only when the
+verifier supplies root hints (`rustls/src/server/tls13.rs:905`); this package has no trust store to
+hint from. Supervisor, delegated by the user.
+**Rejected:** certificate_authorities, which would need a root list the caller did not give; and
+signature_algorithms_cert, which would add a second policy this package does not have.
+
+## Which alert a client certificate failure gets (2026-12-26)
+
+**Decision:** A non-empty context is `illegal_parameter`; an extension in any entry is
+`unsupported_extension`; an empty list when required is `certificate_required`; a certificate that
+does not parse or repeats an extension is `bad_certificate`; a leaf whose key type, curve, size or
+usage is unacceptable is `unsupported_certificate`; a CertificateVerify scheme not offered or not
+fitting the leaf is `illegal_parameter`; a bad signature, including a badly encoded ECDSA one, is
+`decrypt_error`; a message out of order is `unexpected_message`; the server's own cryptography
+failing is `internal_error`.
+**Why:** RFC 8446 §6.2 defines each description; §4.2 makes an unrequested extension response
+`unsupported_extension`, §4.4.3 makes a failed signature `decrypt_error`, and §4.4.2.4 allows
+`certificate_required` for an empty list. rustls differs on two: a non-empty context is `decode_error`
+(`rustls/src/server/tls13.rs:1189`, mapped at `rustls/src/error/mod.rs:1214`) and an entry extension
+falls through to `illegal_parameter` (`rustls/src/server/tls13.rs:1200`,
+`rustls/src/error/mod.rs:1396`); the RFC text decides both here. Supervisor, delegated by the user.
+**Rejected:** continuing unauthenticated after an unacceptable chain, which §4.4.2.4 permits but which
+would make `required: false` mean two different things; and rustls's `decode_error` for the context.
+
+## How large an RSA client key may be (2026-12-26)
+
+**Decision:** rsaEncryption SPKI keys from 2048 to 8192 bits, with the modulus size read before the
+key is imported.
+**Why:** an unauthenticated client chooses the key, and verification cost grows with the modulus, so
+the upper bound limits the work one CertificateVerify can demand. Go's crypto/tls uses the same
+8192-bit bound. The lower bound keeps a weak key out. rustls leaves the bound to its verifier and
+webpki. Supervisor, delegated by the user.
+**Rejected:** importing the key first and reading its size from WebCrypto, which does the work the
+bound is meant to prevent; and no upper bound, which lets one CertificateVerify demand unbounded RSA
+work.
+
+## Whether a connection with client authentication can resume (2026-12-26)
+
+**Decision:** No. A connection with `clientAuthentication` accepts no PSK and issues no ticket, and the
+options type makes `tickets` and `clientAuthentication` mutually exclusive with `never`. At run time
+`clientAuthentication` wins.
+**Why:** RFC 8446 §4.4 says certificate-based client authentication is not available in PSK handshake
+flows, so a resumed connection would skip `verify`; §4.3.2 also forbids CertificateRequest in a PSK
+handshake. rustls likewise sets `doing_client_auth` only on a full handshake
+(`rustls/src/server/tls13.rs:443`). Supervisor, delegated by the user.
+**Rejected:** resuming and asking for the certificate again, which TLS 1.3 cannot express; and a
+warning at run time, which would leave a connection that silently skips authentication.
+
+## What Complete reports for a client certificate (2026-12-26)
+
+**Decision:** `Complete` gains `clientCertificateChain`, an `Option` in the Effect API and `undefined`
+in the native API, carrying copies of the DER chain leaf first. It is absent without client
+authentication and for an anonymous client. No other event carries a chain.
+**Why:** the chain is authenticated only once the client Finished verifies, and the events already
+express an absent value as `Option` in Effect and `undefined` in native. Supervisor, delegated by the
+user.
+**Rejected:** reporting the chain on the server flight, which would hand the caller an unauthenticated
+chain; and a separate event, which would add a step the handshake does not have.
+
 ## Whether a server runs X25519MLKEM768 by default (2026-12-26)
 
 **Decision:** Only when the caller names it in `namedGroups`. Without the option a server negotiates
