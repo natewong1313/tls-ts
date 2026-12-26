@@ -2,7 +2,7 @@
 import { Array as Arr, Effect, ManagedRuntime, Option, Redacted } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
-  CipherSuite,
+  CipherSuite as CoreCipherSuite,
   ConnectionEvent as EffectConnectionEvent,
   createServerConnection as createEffectConnection,
   type ServerIdentity as EffectServerIdentity,
@@ -12,7 +12,8 @@ import {
   tlsLayer,
 } from "@natewong1313/tls-ts-effect-sdk";
 
-export { CipherSuite };
+export const CipherSuite = { ...CoreCipherSuite } as const;
+export type CipherSuite = (typeof CipherSuite)[keyof typeof CipherSuite];
 
 const inspectSymbol: unique symbol = Symbol.for("nodejs.util.inspect.custom");
 
