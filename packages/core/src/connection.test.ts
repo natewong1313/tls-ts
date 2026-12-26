@@ -13,7 +13,7 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { handshakeKeys, hash, serverFinished } from "./handshake/schedule";
+import { sha256Schedule } from "./handshake/schedule";
 import { ed25519Credentials } from "./testing/credentials";
 import {
   type ClientHelloFields,
@@ -230,15 +230,17 @@ const handshakeProof = Effect.fnUntraced(function* (
   flight: ServerFlightEvent,
   before: readonly Uint8Array[],
 ) {
-  const keys = yield* handshakeKeys(
+  const keys = yield* sha256Schedule.handshakeKeys(
     yield* sharedSecret(agreement, pair, flight.initial),
-    yield* hash(...before, flight.initial),
+    yield* sha256Schedule.hash(...before, flight.initial),
   );
-  const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
+  const throughHandshake = yield* sha256Schedule.hash(...before, flight.initial, flight.handshake);
   return {
     keys,
     application: yield* keys.application(throughHandshake),
-    finished: frame(20, [...(yield* serverFinished(keys.handshake.client, throughHandshake))]),
+    finished: frame(20, [
+      ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
+    ]),
   };
 });
 
@@ -294,7 +296,7 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
     yield* connection.read(second);
     second.fill(0);
     flight = flightEvent(yield* connection.output);
-    before = [messageHash(yield* hash(firstBytes)), retry.initial, secondBytes];
+    before = [messageHash(yield* sha256Schedule.hash(firstBytes)), retry.initial, secondBytes];
   } else {
     flight = flightEvent(opened);
     before = [firstBytes];
@@ -308,15 +310,15 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(proof.slice(0, 8)).toEqual(
     Uint8Array.of(15, 0, 0, 68, ...ED25519_SIGNATURE_SCHEME, 0, 64),
   );
-  const signed = signedContent(yield* hash(...before, flight.initial, prefix));
+  const signed = signedContent(yield* sha256Schedule.hash(...before, flight.initial, prefix));
   expect(
     yield* Signature.Signature.use((signatures) =>
       signatures.verify(signing.publicKey, proof.slice(8), signed),
     ),
   ).toBe(true);
-  const serverTag = yield* serverFinished(
+  const serverTag = yield* sha256Schedule.serverFinished(
     derived.keys.handshake.server,
-    yield* hash(...before, flight.initial, prefix, proof),
+    yield* sha256Schedule.hash(...before, flight.initial, prefix, proof),
   );
   expect(finished).toEqual(frame(20, [...serverTag]));
   expect(Redacted.value(flight.serverApplicationSecret)).toEqual(derived.application.server);

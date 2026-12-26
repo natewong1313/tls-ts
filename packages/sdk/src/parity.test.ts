@@ -1,7 +1,7 @@
 import { Effect, Option, Redacted } from "effect";
 import { KeyAgreement, KeyFormat } from "effect/crypto";
 import { expect, it } from "vite-plus/test";
-import { hash, handshakeKeys, serverFinished } from "../../core/src/handshake/schedule";
+import { sha256Schedule } from "../../core/src/handshake/schedule";
 import {
   type ClientHelloFields,
   clientHello,
@@ -167,12 +167,21 @@ const clientProof = (
       flight.initial.slice(SERVER_SHARE_OFFSET),
     );
     const shared = yield* agreement.deriveSharedSecret(pair.privateKey, peer);
-    const keys = yield* handshakeKeys(shared, yield* hash(...before, flight.initial));
-    const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
+    const keys = yield* sha256Schedule.handshakeKeys(
+      shared,
+      yield* sha256Schedule.hash(...before, flight.initial),
+    );
+    const throughHandshake = yield* sha256Schedule.hash(
+      ...before,
+      flight.initial,
+      flight.handshake,
+    );
     return {
       keys,
       application: yield* keys.application(throughHandshake),
-      finished: frame(20, [...(yield* serverFinished(keys.handshake.client, throughHandshake))]),
+      finished: frame(20, [
+        ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
+      ]),
     };
   }).pipe(Effect.provide(tlsLayer));
 
@@ -219,9 +228,15 @@ const transcriptBefore = (
   Option.match(retry, {
     onNone: () => Effect.succeed<readonly Uint8Array[]>([first]),
     onSome: (view) =>
-      hash(first).pipe(
-        Effect.map((digest): readonly Uint8Array[] => [messageHash(digest), view.initial, second]),
-      ),
+      sha256Schedule
+        .hash(first)
+        .pipe(
+          Effect.map((digest): readonly Uint8Array[] => [
+            messageHash(digest),
+            view.initial,
+            second,
+          ]),
+        ),
   }).pipe(Effect.provide(tlsLayer));
 
 /** The fields a handshake failure exposes to a caller, whichever SDK raised it. */

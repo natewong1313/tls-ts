@@ -2,7 +2,7 @@ import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import { expect } from "vite-plus/test";
 import { tlsLayer } from "../index";
-import { hash, retryTranscript } from "./schedule";
+import { sha256Schedule, sha384Schedule } from "./schedule";
 import { join } from "../wire/writer";
 
 const hex = (bytes: string) =>
@@ -92,18 +92,45 @@ const SERVER_HELLO = hex(`
 
 it.effect("frames ClientHello1 as message_hash before the HelloRetryRequest", () =>
   Effect.gen(function* () {
-    const transcript = yield* retryTranscript(CLIENT_HELLO_1, HELLO_RETRY_REQUEST, CLIENT_HELLO_2);
+    const transcript = yield* sha256Schedule.retryTranscript(
+      CLIENT_HELLO_1,
+      HELLO_RETRY_REQUEST,
+      CLIENT_HELLO_2,
+    );
     expect(transcript.subarray(0, 4)).toEqual(hex("fe000020"));
-    expect(transcript.subarray(4, 36)).toEqual(yield* hash(CLIENT_HELLO_1));
+    expect(transcript.subarray(4, 36)).toEqual(yield* sha256Schedule.hash(CLIENT_HELLO_1));
     expect(transcript.subarray(36)).toEqual(join(HELLO_RETRY_REQUEST, CLIENT_HELLO_2));
   }).pipe(Effect.provide(tlsLayer)),
 );
 
 it.effect("matches the RFC 8448 section 5 transcript hash after the HelloRetryRequest", () =>
   Effect.gen(function* () {
-    const transcript = yield* retryTranscript(CLIENT_HELLO_1, HELLO_RETRY_REQUEST, CLIENT_HELLO_2);
-    expect(yield* hash(transcript, SERVER_HELLO)).toEqual(
+    const transcript = yield* sha256Schedule.retryTranscript(
+      CLIENT_HELLO_1,
+      HELLO_RETRY_REQUEST,
+      CLIENT_HELLO_2,
+    );
+    expect(yield* sha256Schedule.hash(transcript, SERVER_HELLO)).toEqual(
       hex("8aa8e828ec2f8a884fec95a3139de01c15a3daa7ff5bfc3f4bfcc21b438d7bf8"),
+    );
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("frames a SHA-384 message_hash and hashes the retry transcript", () =>
+  Effect.gen(function* () {
+    const first = hex("0100000461626364");
+    const retry = hex("020000020304");
+    const second = hex("010000020506");
+    const transcript = yield* sha384Schedule.retryTranscript(first, retry, second);
+    expect(transcript).toEqual(
+      hex(
+        "fe000030ce6afd81c1c29f4bb8b570688ec324a01c3687024508b0d9103d62ed6727fe761bd168663aef9f9491bb95b374905a4e020000020304010000020506",
+      ),
+    );
+    expect(yield* sha384Schedule.hash(transcript)).toEqual(
+      hex(
+        "b55e5c6e8df74fd68c422a477842141d3f33f1aa4c54c74ffad6b62a36f6b03048391e1695b929ccc6beeccbf585bcdb",
+      ),
     );
   }).pipe(Effect.provide(tlsLayer)),
 );
