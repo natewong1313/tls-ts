@@ -65,7 +65,7 @@ export default defineConfig({
    * The neutral platform keeps the same output usable in Node and Workers.
    */
   pack: {
-    entry: { index: "src/index.ts", effect: "packages/effect-sdk/src/index.ts" },
+    entry: { index: "packages/sdk/src/index.ts", effect: "packages/effect-sdk/src/index.ts" },
     format: "esm",
     dts: true,
     sourcemap: true,

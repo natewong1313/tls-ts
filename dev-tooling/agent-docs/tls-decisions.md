@@ -12,12 +12,21 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## How callers choose an SDK (2026-12-25)
+
+**Decision:** Publish one package. Import the native TypeScript API from `@natewong1313/tls-ts`
+and the Effect API from `@natewong1313/tls-ts/effect`.
+**Why:** Both APIs share the safety checks in the Effect core. Native callers work with plain values
+and promises, and the package installs Effect for them.
+**Rejected:** Removing Effect from the core or asking native callers to supply it as a peer dependency.
+
 ## How a caller drives a handshake that may need HelloRetryRequest (2026-12-25)
 
 **Decision:** `createServerConnection(identity, transportParameters)` returns a connection directly. The
 caller passes each complete handshake message to `connection.read(message)` and drains
-`connection.output` for tagged events. The connection tracks the retry itself and exposes no
-continuation, as rustls's QUIC connection does.
+`connection.output` for events. Effect SDK events are tagged. Native events and errors carry no
+`_tag`, so native callers narrow events by field and errors with `instanceof`. The connection tracks
+the retry itself and exposes no continuation, as rustls's QUIC connection does.
 **Why:** the caller feeds messages without having to understand the retry sequence.
 **Rejected:** an explicit `retry.resume` continuation returned to the caller, which asks the caller to
 hold and resume handshake state. Also rejected a separate retry entrypoint such as `acceptRetry`, which
