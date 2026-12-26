@@ -16,7 +16,8 @@ const empty = new Uint8Array();
  * Each expansion here requests one hash output, so a single HMAC block suffices.
  *
  * A retry replaces ClientHello1 with a framed message_hash containing its digest (§4.4.1).
- * The application secrets use the transcript through the server Finished.
+ * The application secrets use the transcript through the server Finished, and the resumption master
+ * secret the transcript through the client Finished.
  */
 const makeSchedule = (mac: Mac.Algorithm) => {
   const digest = mac.hash;
@@ -70,6 +71,8 @@ const makeSchedule = (mac: Mac.Algorithm) => {
     return {
       handshake,
       application: (throughFinished: Uint8Array) => traffic(master, "ap", throughFinished),
+      resumptionMasterSecret: (throughClientFinished: Uint8Array) =>
+        expand(master, "res master", throughClientFinished),
     };
   });
 
@@ -87,6 +90,8 @@ const makeSchedule = (mac: Mac.Algorithm) => {
     hash,
     retryTranscript,
     handshakeKeys,
+    resumptionPsk: (resumptionMasterSecret: Uint8Array, nonce: Uint8Array) =>
+      expand(resumptionMasterSecret, "resumption", nonce),
     serverFinished,
     clientVerifier,
   };

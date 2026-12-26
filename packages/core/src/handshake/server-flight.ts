@@ -15,6 +15,7 @@ import { extension, join, message, snapshot, u16, vector } from "../wire/writer"
 import type { NamedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
 import type { KeySchedule, TrafficSecrets } from "./schedule";
+import { type SessionTickets, type TicketIssuer, ticketIssuer } from "./session-ticket";
 
 /**
  * The server's reply to a ClientHello.
@@ -51,6 +52,8 @@ export interface PendingFinished {
   readonly verifyDataLength: number;
   /** Protects 1-RTT packets the client sends, and is released only once `verify` succeeds. */
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
+  /** Issues the tickets the client Finished unlocks, when this connection issues any. */
+  readonly issueTickets: Option.Option<TicketIssuer>;
 }
 
 const encryptedExtensions = (
@@ -146,16 +149,26 @@ const authenticate = Effect.fnUntraced(function* (
 });
 
 /**
+ * The tickets a flight will issue: the caller configured them, and the client offered psk_dhe_ke
+ * (RFC 8446 §4.2.9).
+ */
+const ticketsToIssue = (offer: ReadyFields, tickets: Option.Option<SessionTickets>) =>
+  offer.pskDheKe ? tickets : Option.none();
+
+/**
  * Builds the server's flight for a ClientHello that needs no retry, and the check of its answer.
  *
  * @param transcript - The handshake messages before the ServerHello: the ClientHello, or the
  * messages that replace it after a HelloRetryRequest (RFC 8446 §4.4.1).
+ * @param tickets - The caller's ticket configuration, which the flight keeps only when it will
+ * issue tickets.
  */
 export const buildFlight = Effect.fnUntraced(function* (
   credential: ServerCredential,
   transportParameters: Uint8Array,
   offer: ReadyFields,
   transcript: Uint8Array,
+  tickets: Option.Option<SessionTickets>,
 ) {
   const schedule = offer.suite.schedule;
   const extensions = encryptedExtensions(offer.protocol, transportParameters, offer.serverName);
@@ -187,6 +200,15 @@ export const buildFlight = Effect.fnUntraced(function* (
     verify: yield* schedule.clientVerifier(keys.handshake.client, transcriptHash),
     verifyDataLength: schedule.digestLength,
     clientApplicationSecret: Redacted.make(application.client),
+    issueTickets: Option.map(ticketsToIssue(offer, tickets), (config) =>
+      ticketIssuer(config, {
+        suite: offer.suite,
+        protocol: offer.protocol,
+        serverName: offer.serverName,
+        masterSecret: keys.resumptionMasterSecret,
+        transcript: join(hellos, handshake),
+      }),
+    ),
   };
   return { flight, pending };
 });

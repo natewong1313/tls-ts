@@ -1,4 +1,4 @@
-import { Data, Effect, Redacted, Result, Semaphore } from "effect";
+import { Data, Effect, Option, Redacted, Result, Semaphore } from "effect";
 import { Alert, alert, cryptographyFailed, type HandshakeError } from "./errors";
 import {
   buildFlight,
@@ -8,6 +8,7 @@ import {
 } from "./handshake/server-flight";
 import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
+import type { SessionTickets } from "./handshake/session-ticket";
 import {
   credentialAt,
   type ServerIdentity,
@@ -37,6 +38,13 @@ interface InitialFields {
 interface CompleteFields {
   /** Protects 1-RTT packets the client sends. */
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
+  /**
+   * Complete NewSessionTicket messages, to send in 1-RTT CRYPTO frames.
+   *
+   * Empty when the server issues none. Retransmit these bytes as they are; the connection never
+   * issues a ticket twice.
+   */
+  readonly sessionTickets: readonly Uint8Array[];
 }
 
 /** One handshake step's result: bytes to send, or a secret to keep. */
@@ -57,6 +65,16 @@ export type ServerFlightEvent = Data.TaggedEnum.Value<ConnectionEvent, "ServerFl
 
 /** The handshake is complete, and the client's 1-RTT secret is ready. */
 export type CompleteEvent = Data.TaggedEnum.Value<ConnectionEvent, "Complete">;
+
+/** What a caller chooses about one connection. */
+export interface ServerConnectionOptions {
+  /**
+   * Issues resumption tickets after the client Finished.
+   *
+   * Omit it to issue none.
+   */
+  readonly tickets?: SessionTickets;
+}
 
 /**
  * One server handshake, tracked between messages.
@@ -110,10 +128,11 @@ interface Step {
 interface Local {
   readonly identity: SigningIdentity;
   readonly transportParameters: Uint8Array;
+  readonly tickets: Option.Option<SessionTickets>;
 }
 
 const answer = Effect.fnUntraced(function* (
-  { identity, transportParameters }: Local,
+  { identity, transportParameters, tickets }: Local,
   offer: ReadyFields,
   transcript: Uint8Array,
 ) {
@@ -122,6 +141,7 @@ const answer = Effect.fnUntraced(function* (
     transportParameters,
     offer,
     transcript,
+    tickets,
   );
   return { next: State.AwaitingFinished(pending), event: ConnectionEvent.ServerFlight(flight) };
 });
@@ -164,15 +184,19 @@ const verifyData = (message: Uint8Array, length: number) =>
   });
 
 const readFinished = Effect.fnUntraced(function* (
-  { verify, verifyDataLength, clientApplicationSecret }: PendingFinished,
+  { verify, verifyDataLength, clientApplicationSecret, issueTickets }: PendingFinished,
   message: Uint8Array,
 ) {
   if (!(yield* verify(yield* Effect.fromResult(verifyData(message, verifyDataLength))))) {
     return yield* alert(Alert.DecryptError, "Client Finished verification failed.");
   }
+  const sessionTickets = yield* Option.match(issueTickets, {
+    onNone: () => Effect.succeed<readonly Uint8Array[]>([]),
+    onSome: (issue) => issue(message),
+  });
   return {
     next: State.Complete(),
-    event: ConnectionEvent.Complete({ clientApplicationSecret }),
+    event: ConnectionEvent.Complete({ clientApplicationSecret, sessionTickets }),
   };
 });
 
@@ -198,10 +222,12 @@ const step = Effect.fn("Tls.read")(
 export const createServerConnection = (
   identity: ServerIdentity,
   transportParameters: Uint8Array,
+  options?: ServerConnectionOptions,
 ): ServerConnection => {
   const local: Local = {
     identity: signingIdentity(identity),
     transportParameters: snapshot(transportParameters),
+    tickets: Option.fromUndefinedOr(options?.tickets),
   };
   const serial = Semaphore.makeUnsafe(1);
   let state: State = State.Start();

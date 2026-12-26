@@ -41,7 +41,7 @@ const rejects = (input: Uint8Array, description: number, name?: string) =>
 /** GREASE extension types, which a server must ignore (RFC 8446 §4.1.2). */
 const UNRECOGNIZED_EXTENSIONS = [0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0xaaaa, 0xfafa] as const;
 
-const standardResult = () =>
+const standardResult = (pskDheKe = false) =>
   Result.succeed({
     _tag: "Ready",
     share: {
@@ -53,6 +53,7 @@ const standardResult = () =>
     transportParameters: Uint8Array.of(7),
     credential: 0,
     serverName: Option.none(),
+    pskDheKe,
   });
 
 const extension = (id: number, data: number[]): [number, number[]] => [id, data];
@@ -69,6 +70,7 @@ const keyShareResult = (group: 23 | 29) =>
     transportParameters: Uint8Array.of(7),
     credential: 0,
     serverName: Option.none(),
+    pskDheKe: false,
   });
 
 const pskExtension = (identity: Uint8Array, age: Uint8Array, binder: Uint8Array) => [
@@ -121,6 +123,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             suite: AES128,
             credential: 0,
             serverName: Option.none(),
+            pskDheKe: false,
           }),
         );
       }),
@@ -273,6 +276,38 @@ it("requires a PSK offer to come last and to name its exchange modes", () => {
   rejects(encode(standard().set(41, [])), 109);
 });
 
+/** Mode lists a ClientHello may carry, and whether one of them is `psk_dhe_ke` (RFC 8446 §4.2.9). */
+const PSK_MODE_LISTS: readonly (readonly [readonly number[], boolean])[] = [
+  [[0], false],
+  [[2], false],
+  [[255], false],
+  [[1], true],
+  [[0, 1], true],
+  [[1, 0], true],
+  [[2, 1, 0], true],
+];
+
+it.effect("reads psk_dhe_ke from the mode list a ClientHello carries (RFC 8446 §4.2.9)", () =>
+  checkProperty(
+    Arbitrary.all({ modes: pick(PSK_MODE_LISTS), offered: pick([true, false]) }),
+    ["absent", "psk_dhe_ke", "psk_ke only"],
+    ({ modes: [modes, dheKe], offered }, reached) =>
+      Effect.sync(() => {
+        reached(offered ? (dheKe ? "psk_dhe_ke" : "psk_ke only") : "absent");
+        const list: [number, number[]] = [45, [modes.length, ...modes]];
+        const entries: [number, number[]][] = [...standard(), ...(offered ? [list] : [])];
+        expect(parse(encode(entries))).toEqual(standardResult(offered && dheKe));
+      }),
+  ),
+);
+
+it("rejects a psk_key_exchange_modes that breaks its struct (RFC 8446 §4.2.9)", () => {
+  const modes = (data: number[]): [number, number[]] => [45, data];
+  rejects(encode([...standard(), modes([0])]), 50);
+  rejects(encode([...standard(), modes([2, 1])]), 50);
+  rejects(encode([...standard(), modes([1, 1, 0])]), 50);
+});
+
 it.effect(
   "accepts a generated unrecognized extension at every position (RFC 8446 §§4.1.2, 4.2)",
   () =>
@@ -324,7 +359,7 @@ it.effect("ignores an unused PSK offer with a realistic encoding (RFC 8446 §4.2
           [45, [1, mode]],
           [41, pskExtension(identity, age, binder)],
         ];
-        expect(parse(encode(entries))).toEqual(standardResult());
+        expect(parse(encode(entries))).toEqual(standardResult(mode === 1));
       }),
   ),
 );

@@ -162,7 +162,10 @@ export const parseSecondHello = (
 ): Result.Result<ReadyFields, HandshakeError> =>
   Result.gen(function* () {
     const second = yield* readClientHello(message);
-    const { shares, protocol, transportParameters, host } = yield* readOffer(second, preferences);
+    const { shares, protocol, transportParameters, host, pskDheKe } = yield* readOffer(
+      second,
+      preferences,
+    );
     const share = yield* retriedShare(opening.group, shares);
     yield* checkUnchanged(opening.hello, second);
     return {
@@ -172,5 +175,6 @@ export const parseSecondHello = (
       transportParameters,
       credential: opening.credential,
       serverName: host.serverName,
+      pskDheKe,
     };
   });

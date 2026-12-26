@@ -5,6 +5,8 @@ export const join = (...parts: readonly Uint8Array[]) => Bytes.concat(parts);
 
 export const u16 = (value: number) => Uint8Array.of(value >> 8, value);
 
+export const u32 = (value: number) => Uint8Array.of(value >>> 24, value >>> 16, value >>> 8, value);
+
 /**
  * Writes the parts after a prefix that holds their total length.
  *
