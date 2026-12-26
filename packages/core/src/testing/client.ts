@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { KeyAgreement } from "effect/crypto";
-import { handshakeKeys, hash, serverFinished } from "../handshake/schedule";
+import { sha256Schedule } from "../handshake/schedule";
 import { type ClientHelloFields, clientHello, frame, h2, h3, type KeyShare } from "./client-hello";
 
 /** The X25519 named group (RFC 8446 §4.2.7). */
@@ -98,14 +98,16 @@ export const clientProof = Effect.fnUntraced(function* (
     pair.publicKey.algorithm,
     flight.initial.slice(SERVER_SHARE_OFFSET),
   );
-  const keys = yield* handshakeKeys(
+  const keys = yield* sha256Schedule.handshakeKeys(
     yield* agreement.deriveSharedSecret(pair.privateKey, peer),
-    yield* hash(...before, flight.initial),
+    yield* sha256Schedule.hash(...before, flight.initial),
   );
-  const throughHandshake = yield* hash(...before, flight.initial, flight.handshake);
+  const throughHandshake = yield* sha256Schedule.hash(...before, flight.initial, flight.handshake);
   return {
     keys,
     application: yield* keys.application(throughHandshake),
-    finished: frame(20, [...(yield* serverFinished(keys.handshake.client, throughHandshake))]),
+    finished: frame(20, [
+      ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
+    ]),
   };
 });

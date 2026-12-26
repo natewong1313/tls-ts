@@ -14,13 +14,7 @@ import {
 import { extension, join, message, snapshot, u16, vector } from "../wire/writer";
 import type { NamedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
-import {
-  clientVerifier,
-  handshakeKeys,
-  hash,
-  serverFinished,
-  type TrafficSecrets,
-} from "./schedule";
+import { sha256Schedule, type TrafficSecrets } from "./schedule";
 
 /**
  * The server's reply to a ClientHello.
@@ -51,6 +45,8 @@ export interface PendingFinished {
   readonly verify: (
     verifyData: Uint8Array,
   ) => Effect.Effect<boolean, CryptoError.CryptoError, Mac.Mac>;
+  /** Bytes in the verify_data the schedule's hash produces (RFC 8446 §4.4.4). */
+  readonly verifyDataLength: number;
   /** Protects 1-RTT packets the client sends, and is released only once `verify` succeeds. */
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
 }
@@ -133,9 +129,12 @@ const authenticate = Effect.fnUntraced(function* (
   extensions: Uint8Array,
 ) {
   const unsigned = join(extensions, credential.certificate);
-  const proof = yield* credential.certificateVerify(yield* hash(hellos, unsigned));
+  const proof = yield* credential.certificateVerify(yield* sha256Schedule.hash(hellos, unsigned));
   const signed = join(unsigned, proof);
-  const verifyData = yield* serverFinished(serverSecret, yield* hash(hellos, signed));
+  const verifyData = yield* sha256Schedule.serverFinished(
+    serverSecret,
+    yield* sha256Schedule.hash(hellos, signed),
+  );
   return join(signed, message(HandshakeType.Finished, verifyData));
 });
 
@@ -156,9 +155,9 @@ export const buildFlight = Effect.fnUntraced(function* (
   const initial = yield* serverHello(offer.share.group, publicKey);
 
   const hellos = join(transcript, initial);
-  const keys = yield* handshakeKeys(shared, yield* hash(hellos));
+  const keys = yield* sha256Schedule.handshakeKeys(shared, yield* sha256Schedule.hash(hellos));
   const handshake = yield* authenticate(credential, keys.handshake.server, hellos, extensions);
-  const transcriptHash = yield* hash(hellos, handshake);
+  const transcriptHash = yield* sha256Schedule.hash(hellos, handshake);
   const application = yield* keys.application(transcriptHash);
 
   const flight: ServerFlight = {
@@ -170,7 +169,8 @@ export const buildFlight = Effect.fnUntraced(function* (
     serverApplicationSecret: Redacted.make(application.server),
   };
   const pending: PendingFinished = {
-    verify: yield* clientVerifier(keys.handshake.client, transcriptHash),
+    verify: yield* sha256Schedule.clientVerifier(keys.handshake.client, transcriptHash),
+    verifyDataLength: sha256Schedule.digestLength,
     clientApplicationSecret: Redacted.make(application.client),
   };
   return { flight, pending };

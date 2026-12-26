@@ -13,7 +13,7 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { hash, serverFinished } from "./handshake/schedule";
+import { sha256Schedule } from "./handshake/schedule";
 import {
   type Client,
   CLIENT_PARAMETERS,
@@ -208,7 +208,7 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
     yield* connection.read(second);
     second.fill(0);
     flight = flightEvent(yield* connection.output);
-    before = [messageHash(yield* hash(firstBytes)), retry.initial, secondBytes];
+    before = [messageHash(yield* sha256Schedule.hash(firstBytes)), retry.initial, secondBytes];
   } else {
     flight = flightEvent(opened);
     before = [firstBytes];
@@ -222,15 +222,15 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(proof.slice(0, 8)).toEqual(
     Uint8Array.of(15, 0, 0, 68, ...ED25519_SIGNATURE_SCHEME, 0, 64),
   );
-  const signed = signedContent(yield* hash(...before, flight.initial, prefix));
+  const signed = signedContent(yield* sha256Schedule.hash(...before, flight.initial, prefix));
   expect(
     yield* Signature.Signature.use((signatures) =>
       signatures.verify(signing.publicKey, proof.slice(8), signed),
     ),
   ).toBe(true);
-  const serverTag = yield* serverFinished(
+  const serverTag = yield* sha256Schedule.serverFinished(
     derived.keys.handshake.server,
-    yield* hash(...before, flight.initial, prefix, proof),
+    yield* sha256Schedule.hash(...before, flight.initial, prefix, proof),
   );
   expect(finished).toEqual(frame(20, [...serverTag]));
   expect(Redacted.value(flight.serverApplicationSecret)).toEqual(derived.application.server);

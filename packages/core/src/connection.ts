@@ -8,7 +8,7 @@ import {
 } from "./handshake/server-flight";
 import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
-import { retryTranscript } from "./handshake/schedule";
+import { sha256Schedule } from "./handshake/schedule";
 import {
   credentialAt,
   type ServerIdentity,
@@ -149,25 +149,22 @@ const readRetriedHello = Effect.fnUntraced(function* (
   second: Uint8Array,
 ) {
   const offer = yield* Effect.fromResult(parseSecondHello(opening, second, local.identity));
-  return yield* answer(local, offer, yield* retryTranscript(first, retry, second));
+  return yield* answer(local, offer, yield* sha256Schedule.retryTranscript(first, retry, second));
 });
 
-/** Bytes in a Finished whose hash is SHA-256 (RFC 8446 §4.4.4). */
-const VERIFY_DATA_LENGTH = 32;
-
-const verifyData = (message: Uint8Array) =>
+const verifyData = (message: Uint8Array, length: number) =>
   Result.gen(function* () {
     const body = yield* readMessage(message, HandshakeType.Finished);
-    const bytes = yield* body.readBytes(VERIFY_DATA_LENGTH);
+    const bytes = yield* body.readBytes(length);
     yield* body.end();
     return bytes;
   });
 
 const readFinished = Effect.fnUntraced(function* (
-  { verify, clientApplicationSecret }: PendingFinished,
+  { verify, verifyDataLength, clientApplicationSecret }: PendingFinished,
   message: Uint8Array,
 ) {
-  if (!(yield* verify(yield* Effect.fromResult(verifyData(message))))) {
+  if (!(yield* verify(yield* Effect.fromResult(verifyData(message, verifyDataLength))))) {
     return yield* alert(Alert.DecryptError, "Client Finished verification failed.");
   }
   return {

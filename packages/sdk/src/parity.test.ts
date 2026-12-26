@@ -1,7 +1,7 @@
 import { Effect, Option, Redacted } from "effect";
 import { KeyFormat } from "effect/crypto";
 import { expect, it } from "vite-plus/test";
-import { hash } from "../../core/src/handshake/schedule";
+import { sha256Schedule } from "../../core/src/handshake/schedule";
 import {
   type Client,
   CLIENT_PARAMETERS,
@@ -160,9 +160,15 @@ const transcriptBefore = (
   Option.match(retry, {
     onNone: () => Effect.succeed<readonly Uint8Array[]>([first]),
     onSome: (view) =>
-      hash(first).pipe(
-        Effect.map((digest): readonly Uint8Array[] => [messageHash(digest), view.initial, second]),
-      ),
+      sha256Schedule
+        .hash(first)
+        .pipe(
+          Effect.map((digest): readonly Uint8Array[] => [
+            messageHash(digest),
+            view.initial,
+            second,
+          ]),
+        ),
   }).pipe(Effect.provide(tlsLayer));
 
 /** The fields a handshake failure exposes to a caller, whichever SDK raised it. */

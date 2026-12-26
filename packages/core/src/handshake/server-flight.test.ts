@@ -3,7 +3,7 @@ import { Cause, Effect, Layer, Logger, Redacted, Result } from "effect";
 import { CryptoError, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import { ConnectionEvent, makeServerIdentity, tlsLayer } from "../index";
-import { hash, serverFinished } from "./schedule";
+import { sha256Schedule } from "./schedule";
 import { clientProof, type Group, makeClient, P256, X25519 } from "../testing/client";
 import { openConnection } from "../testing/connection";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
@@ -58,16 +58,16 @@ for (const group of [X25519, P256] satisfies readonly Group[]) {
         ...new Uint8Array(64).fill(32),
         ...new TextEncoder().encode("TLS 1.3, server CertificateVerify"),
         0,
-        ...(yield* hash(opening.clientHello, flight.initial, prefix)),
+        ...(yield* sha256Schedule.hash(opening.clientHello, flight.initial, prefix)),
       );
       const cv = flight.handshake.slice(prefix.length, -36);
       expect(cv.slice(0, 8)).toEqual(Uint8Array.of(15, 0, 0, 68, 8, 7, 0, 64));
       expect(
         yield* Signature.Signature.use((s) => s.verify(signing.publicKey, cv.slice(8), signed)),
       ).toBe(true);
-      const serverTag = yield* serverFinished(
+      const serverTag = yield* sha256Schedule.serverFinished(
         proof.keys.handshake.server,
-        yield* hash(opening.clientHello, flight.initial, prefix, cv),
+        yield* sha256Schedule.hash(opening.clientHello, flight.initial, prefix, cv),
       );
       expect(flight.handshake.slice(-36)).toEqual(frame(20, [...serverTag]));
       expect(Redacted.value(flight.serverApplicationSecret)).toEqual(proof.application.server);
@@ -167,7 +167,11 @@ it.effect("selects the first compatible credential in server order", () =>
         ...new Uint8Array(64).fill(32),
         ...new TextEncoder().encode("TLS 1.3, server CertificateVerify"),
         0,
-        ...(yield* hash(clientHello, flight.initial, flight.handshake.slice(0, proofStart))),
+        ...(yield* sha256Schedule.hash(
+          clientHello,
+          flight.initial,
+          flight.handshake.slice(0, proofStart),
+        )),
       );
       expect(
         yield* Signature.Signature.use((s) => s.verify(selected.publicKey, signature, signed)),
