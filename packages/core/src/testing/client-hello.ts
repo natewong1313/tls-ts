@@ -18,6 +18,19 @@ export type KeyShare = readonly [number, Uint8Array];
 /** An extension: its type and its content. */
 export type Extension = readonly [number, number[]];
 
+/** One server_name entry: its name type and the bytes of its name (RFC 6066 §3). */
+export type ServerNameEntry = readonly [number, number[]];
+
+/** Writes a ServerNameList extension from its entries (RFC 6066 §3). */
+export const serverNameList = (...entries: ServerNameEntry[]): Extension => [
+  0,
+  list(entries.flatMap(([type, name]) => [type, ...list(name)])),
+];
+
+/** The server_name extension that names one DNS hostname. */
+export const serverName = (hostname: string): Extension =>
+  serverNameList([0, [...new TextEncoder().encode(hostname)]]);
+
 /** The fields of a ClientHello that a test varies. */
 export interface ClientHelloFields {
   /** legacy_version, as its two bytes. */

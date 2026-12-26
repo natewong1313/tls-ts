@@ -114,6 +114,12 @@ export interface ServerCredentialOptions {
   readonly privateKey: CryptoKey;
 }
 
+/** One certificate chain and its key, bound to the DNS hostname it serves. */
+export interface ServerNamedCredentialOptions extends ServerCredentialOptions {
+  /** The exact ASCII DNS hostname this credential serves; compared case-insensitively. */
+  readonly serverName: string;
+}
+
 /** What a caller chooses about a server with one certificate chain. */
 export interface ServerIdentityOptions extends ServerCredentialOptions {
   /** ALPN names in order of preference, each 1 to 255 bytes. */
@@ -130,6 +136,20 @@ export interface ServerCredentialsOptions {
    * A handshake uses the first one whose signature scheme the client offers.
    */
   readonly credentials: readonly [ServerCredentialOptions, ...ServerCredentialOptions[]];
+}
+
+/** What a caller chooses about a server that selects a credential by server_name (RFC 6066 §3). */
+export interface ServerNamedCredentialsOptions {
+  /** ALPN names in order of preference, each 1 to 255 bytes. */
+  readonly protocols: readonly Uint8Array[];
+  /**
+   * At least one hostname-bound credential, in server preference order.
+   *
+   * A handshake uses the first credential for the ClientHello's hostname whose signature scheme the
+   * client offers. A hostname with no credential gets `unrecognized_name`, and a ClientHello with no
+   * server_name gets `missing_extension`.
+   */
+  readonly credentials: readonly [ServerNamedCredentialOptions, ...ServerNamedCredentialOptions[]];
 }
 
 const identityBrand: unique symbol = Symbol("tls-ts.ServerIdentity");
@@ -242,28 +262,30 @@ const copyChain = (
 
 /** The credential pairs a caller configured, in server order. */
 const credentialOptions = (
-  options: ServerIdentityOptions | ServerCredentialsOptions,
-): readonly ServerCredentialOptions[] =>
+  options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
+): readonly (ServerCredentialOptions | ServerNamedCredentialOptions)[] =>
   "credentials" in options ? options.credentials : [options];
 
 /** A copied chain and its key, with the algorithm that key signs with. */
 interface PreparedCredential {
   readonly certificateChain: readonly [Uint8Array, ...Uint8Array[]];
+  readonly serverName: Option.Option<string>;
   readonly cryptoKey: CryptoKey;
   readonly algorithm: ServerKeyAlgorithm;
 }
 
 /** Copies a credential and reads its key algorithm before the first await. */
-const prepareCredential = ({
-  certificateChain,
-  privateKey,
-}: ServerCredentialOptions): PreparedCredential => {
+const prepareCredential = (
+  credential: ServerCredentialOptions | ServerNamedCredentialOptions,
+): PreparedCredential => {
+  const { certificateChain, privateKey } = credential;
   const algorithm = serverKeyAlgorithm(privateKey);
   if (Option.isNone(algorithm)) {
     throw invalid("the key must be ECDSA P-256, RSA-PSS with SHA-256, or Ed25519.");
   }
   return {
     certificateChain: copyChain(certificateChain),
+    serverName: "serverName" in credential ? Option.some(credential.serverName) : Option.none(),
     cryptoKey: privateKey,
     algorithm: algorithm.value,
   };
@@ -272,13 +294,14 @@ const prepareCredential = ({
 /**
  * Checks and encodes a server's configuration. Call it once, before serving.
  *
- * A caller gives either one credential pair or a nonempty list in server order. Every pair is
- * checked; a handshake uses the first whose signature scheme the client offers. The key may be
- * non-extractable, but it must be a private key with the `sign` usage. A failure is an
- * `InvalidServerIdentity`.
+ * A caller gives one credential pair, a nonempty list in server order, or a nonempty list bound to
+ * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
+ * client offers. A named list requires server_name and selects only among the credentials bound to
+ * the hostname it carries. The key may be non-extractable, but it must be a private key with the
+ * `sign` usage. A failure is an `InvalidServerIdentity`.
  */
 export const makeServerIdentity = async (
-  options: ServerIdentityOptions | ServerCredentialsOptions,
+  options: ServerIdentityOptions | ServerCredentialsOptions | ServerNamedCredentialsOptions,
 ): Promise<ServerIdentity> => {
   const configured = credentialOptions(options);
   const credentials = configured.map(prepareCredential);
@@ -290,9 +313,13 @@ export const makeServerIdentity = async (
     Effect.gen(function* () {
       const coreCredentials = yield* Effect.forEach(
         credentials,
-        ({ certificateChain, cryptoKey, algorithm }) =>
+        ({ certificateChain, cryptoKey, algorithm, serverName }) =>
           Signature.privateKeyFromCryptoKey(algorithm, cryptoKey).pipe(
-            Effect.map((privateKey) => ({ certificateChain, privateKey })),
+            Effect.map((privateKey) =>
+              Option.isSome(serverName)
+                ? { certificateChain, privateKey, serverName: serverName.value }
+                : { certificateChain, privateKey },
+            ),
           ),
       );
       return yield* makeEffectIdentity({ credentials: coreCredentials, protocols: names });

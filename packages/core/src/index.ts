@@ -18,6 +18,8 @@ export {
   type ServerCredentialsOptions,
   type ServerIdentity,
   type ServerIdentityOptions,
+  type ServerNamedCredentialOptions,
+  type ServerNamedCredentialsOptions,
 } from "./identity/server-identity";
 export type { ServerKeyAlgorithm } from "./identity/signature-scheme";
 export { type TlsCrypto, tlsLayer } from "./tls-layer";

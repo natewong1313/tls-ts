@@ -1,4 +1,4 @@
-import { Effect, Redacted, Result } from "effect";
+import { Effect, Option, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
@@ -55,11 +55,19 @@ export interface PendingFinished {
   readonly clientApplicationSecret: Redacted.Redacted<Uint8Array>;
 }
 
-const encryptedExtensions = (protocol: Uint8Array, transportParameters: Uint8Array) =>
+const encryptedExtensions = (
+  protocol: Uint8Array,
+  transportParameters: Uint8Array,
+  serverName: Option.Option<string>,
+) =>
   message(
     HandshakeType.EncryptedExtensions,
     vector(
       2,
+      ...Option.match(serverName, {
+        onNone: () => [],
+        onSome: () => [extension(ExtensionType.ServerName)],
+      }),
       extension(ExtensionType.Alpn, vector(2, vector(1, protocol))),
       extension(ExtensionType.QuicTransportParameters, transportParameters),
     ),
@@ -143,7 +151,7 @@ export const buildFlight = Effect.fnUntraced(function* (
   offer: ReadyFields,
   transcript: Uint8Array,
 ) {
-  const extensions = encryptedExtensions(offer.protocol, transportParameters);
+  const extensions = encryptedExtensions(offer.protocol, transportParameters, offer.serverName);
   const { publicKey, shared } = yield* agreeOnSecret(offer.share);
   const initial = yield* serverHello(offer.share.group, publicKey);
 

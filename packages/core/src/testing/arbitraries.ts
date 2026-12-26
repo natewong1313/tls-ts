@@ -47,3 +47,25 @@ const byte = integer(0, 255);
 
 export const byteString = (minLength: number, maxLength: number) =>
   Arbitrary.map(Arbitrary.array(byte, { minLength, maxLength }), (bytes) => Uint8Array.from(bytes));
+
+const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+const ALPHANUMERIC = `${LETTERS}0123456789`;
+const LABEL_CHARACTERS = `${ALPHANUMERIC}-`;
+
+/** A DNS label that `normalizeHostname` accepts. */
+const dnsLabel = () =>
+  Arbitrary.map(
+    Arbitrary.all({
+      first: pick(ALPHANUMERIC.split("")),
+      middle: Arbitrary.array(pick(LABEL_CHARACTERS.split("")), { minLength: 0, maxLength: 61 }),
+      last: pick(ALPHANUMERIC.split("")),
+    }),
+    ({ first, middle, last }) => [first, ...middle, last].join(""),
+  );
+
+/** An ASCII DNS hostname that `normalizeHostname` accepts, with one to three labels. */
+export const dnsHostname = () =>
+  Arbitrary.map(Arbitrary.array(dnsLabel(), { minLength: 1, maxLength: 3 }), (labels) => {
+    const last = labels[labels.length - 1].replace(/^\d/u, "a");
+    return [...labels.slice(0, -1), last].join(".");
+  });

@@ -14,6 +14,8 @@ export {
   type ServerIdentity,
   type ServerIdentityOptions,
   type ServerKeyAlgorithm,
+  type ServerNamedCredentialOptions,
+  type ServerNamedCredentialsOptions,
   TlsAlert,
   type TlsCrypto,
   tlsLayer,

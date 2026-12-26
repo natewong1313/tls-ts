@@ -13,6 +13,7 @@ import {
   h3,
   type KeyShare,
   list,
+  serverName,
   standard,
 } from "../testing/client-hello";
 
@@ -26,12 +27,17 @@ const group = (id: number): NamedGroup =>
 
 const x25519 = group(X25519);
 
-const identity = { protocols: [h3], credentials: [{ signatureScheme: 0x807 }] };
+const identity = {
+  protocols: [h3],
+  credentials: [{ signatureScheme: 0x807 }],
+  hosts: Option.none(),
+};
 
 /** Only the second credential matches the client's signature schemes. */
 const mixedIdentity = {
   protocols: [h3],
   credentials: [{ signatureScheme: 0x805 }, { signatureScheme: 0x403 }],
+  hosts: Option.none(),
 } satisfies ServerPreferences;
 
 /** A key share of the shape its group's encoding requires (RFC 8446 §4.2.8.2). */
@@ -108,6 +114,7 @@ const readyFields = (key: Uint8Array) =>
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
+    serverName: Option.none(),
   });
 
 /** Group lists a client may offer, from one with no group the server supports to both of them. */
@@ -142,6 +149,7 @@ it.effect("retries for a group both endpoints support, and fails when they share
               protocol: h3,
               transportParameters: Uint8Array.of(7),
               credential: 0,
+              serverName: Option.none(),
             }),
           );
         } else if (mutual.length > 0) {
@@ -239,6 +247,7 @@ it("keeps the credential chosen from the first ClientHello", () => {
       protocol: h3,
       transportParameters: Uint8Array.of(7),
       credential: 1,
+      serverName: Option.none(),
     }),
   );
 });
@@ -421,4 +430,19 @@ it("rejects the same extensions in another order (RFC 8446 §4.1.2)", () => {
     _tag: "Failure",
     failure: alert(47),
   });
+});
+
+it("rejects switching between configured names after a retry", () => {
+  const preferences = {
+    ...identity,
+    hosts: Option.some(
+      new Map([
+        ["a.test", [0]],
+        ["b.test", [0]],
+      ]),
+    ),
+  };
+  const first = retryOpeningFor(hello({ extra: [serverName("a.test")] }), preferences);
+  const second = hello({ extra: [serverName("b.test")], shares: sharesOf(X25519) });
+  expect(parseSecondHello(first, second, preferences)).toMatchObject({ failure: alert(47) });
 });

@@ -1,7 +1,7 @@
 import { Effect, Result, Schema } from "effect";
 import type { CryptoError } from "effect/crypto";
 
-/** The alert descriptions this server raises (RFC 8446 §6, RFC 7301 §3.2). */
+/** The alert descriptions this server raises (RFC 6066 §3, RFC 8446 §6, RFC 7301 §3.2). */
 export const Alert = {
   UnexpectedMessage: 10,
   HandshakeFailure: 40,
@@ -11,6 +11,7 @@ export const Alert = {
   ProtocolVersion: 70,
   InternalError: 80,
   MissingExtension: 109,
+  UnrecognizedName: 112,
   NoApplicationProtocol: 120,
 } as const;
 
