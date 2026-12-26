@@ -1,6 +1,7 @@
 import { Data, Effect, Option, Redacted, Result, Semaphore } from "effect";
 import { Alert, alert, cryptographyFailed, type HandshakeError } from "./errors";
 import { checkVerdict, type ClientAuthentication } from "./handshake/client-auth";
+import { acceptEarlyData } from "./handshake/early-data";
 import { parseSecondHello } from "./handshake/hello-retry";
 import { parseOpening, type ReadyFields, type RetryFields } from "./handshake/negotiation";
 import { acceptPsk } from "./handshake/pre-shared-key";
@@ -171,8 +172,18 @@ const answer = Effect.fnUntraced(function* (
   offer: ReadyFields,
   transcript: Uint8Array,
   binderBefore: Uint8Array,
+  hello: Option.Option<Uint8Array>,
 ) {
   const resumption = yield* acceptPsk(tickets, offer, binderBefore);
+  const clientEarlySecret = yield* acceptEarlyData({
+    tickets,
+    offered: offer.earlyData,
+    hello,
+    resumption,
+    protocol: offer.protocol,
+    serverName: offer.serverName,
+    schedule: offer.suite.schedule,
+  });
   const { flight, pending } = yield* buildFlight(
     identity,
     transportParameters,
@@ -180,6 +191,7 @@ const answer = Effect.fnUntraced(function* (
     transcript,
     tickets,
     resumption,
+    clientEarlySecret,
     clientAuthentication,
   );
   return {
@@ -212,7 +224,7 @@ const readHello = Effect.fnUntraced(function* (local: Local, clientHello: Uint8A
   const opening = yield* Effect.fromResult(parseOpening(clientHello, local.identity));
   return opening._tag === "Retry"
     ? requestRetry(clientHello, opening)
-    : yield* answer(local, opening, clientHello, EMPTY);
+    : yield* answer(local, opening, clientHello, EMPTY, Option.some(clientHello));
 });
 
 const readRetriedHello = Effect.fnUntraced(function* (
@@ -223,7 +235,7 @@ const readRetriedHello = Effect.fnUntraced(function* (
   const offer = yield* Effect.fromResult(parseSecondHello(opening, second, local.identity));
   const prefix = yield* opening.suite.schedule.retryPrefix(first);
   const before = join(prefix, retry);
-  return yield* answer(local, offer, join(before, second), before);
+  return yield* answer(local, offer, join(before, second), before, Option.none());
 });
 
 const verifyData = (message: Uint8Array, length: number) =>

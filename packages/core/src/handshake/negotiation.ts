@@ -3,6 +3,7 @@ import {
   Alert,
   type HandshakeError,
   illegal,
+  malformed,
   QuicProtocolViolation,
   refuse,
   type TlsAlert,
@@ -57,6 +58,8 @@ export interface ReadyFields extends PskRequest {
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
   readonly credential: Credential;
+  /** Whether the ClientHello asked to send 0-RTT data (RFC 8446 §4.2.10). */
+  readonly earlyData: boolean;
 }
 
 /** What the server has from a ClientHello it needs a retry to answer. */
@@ -95,6 +98,8 @@ interface HelloOffer {
   readonly pskDheKe: boolean;
   /** The pre_shared_key offer it made, when it made one (RFC 8446 §4.2.11). */
   readonly psk: Option.Option<PskOffer>;
+  /** Whether it offered `early_data`, which only a PSK handshake can use (RFC 8446 §4.2.10). */
+  readonly earlyData: boolean;
 }
 
 /** The server_name a ClientHello offered, and the credentials it allows. */
@@ -320,6 +325,19 @@ const readPsk = (message: Uint8Array, extensions: Extensions) =>
     return Option.some({ psks, truncated: message.subarray(0, psks.bindersOffset) });
   });
 
+/**
+ * Whether the ClientHello asks to send 0-RTT data (RFC 8446 §4.2.10).
+ *
+ * The extension body is `Empty`, so any byte in it is `decode_error` (§6.2).
+ */
+const readEarlyData = (extensions: Extensions): Result.Result<boolean, TlsAlert> => {
+  const field = extensions.get(ExtensionType.EarlyData);
+  if (field === undefined) return Result.succeed(false);
+  return field.bytes.length === 0
+    ? Result.succeed(true)
+    : malformed(`The early_data extension must be empty, but ${field.bytes.length} bytes follow.`);
+};
+
 /** Reads what a ClientHello offers, leaving the choice of credential and key share to its caller. */
 export const readOffer = (
   message: Uint8Array,
@@ -349,6 +367,7 @@ export const readOffer = (
     const host = yield* credentialCandidates(extensions, preferences);
     const pskDheKe = yield* readPskDheKe(extensions);
     const psk = yield* readPsk(message, extensions);
+    const earlyData = yield* readEarlyData(extensions);
     const credential = selectCredential(preferences, signatureSchemes, host.candidates);
     if (Option.isNone(psk)) yield* credential;
     return {
@@ -361,6 +380,7 @@ export const readOffer = (
       host,
       pskDheKe,
       psk,
+      earlyData,
     };
   });
 
@@ -385,6 +405,7 @@ const choose = (
     host,
     pskDheKe,
     psk,
+    earlyData,
     credential,
   }: HelloOffer,
   namedGroups: readonly SupportedGroup[],
@@ -402,6 +423,7 @@ const choose = (
           serverName: host.serverName,
           pskDheKe,
           psk,
+          earlyData,
         }),
       );
     }

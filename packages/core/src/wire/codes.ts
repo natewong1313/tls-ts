@@ -20,6 +20,7 @@ export const ExtensionType = {
   SignatureAlgorithms: 13,
   Alpn: 16,
   PreSharedKey: 41,
+  EarlyData: 42,
   SupportedVersions: 43,
   PskKeyExchangeModes: 45,
   KeyShare: 51,

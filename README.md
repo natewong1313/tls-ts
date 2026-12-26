@@ -69,3 +69,55 @@ A client-authenticated connection runs a full handshake: it accepts no PSK and i
 `tickets` and `clientAuthentication` cannot both be given. The server application secret is released
 with the flight, before the client is authenticated, so send nothing meant only for an authenticated
 client until `Complete` reports `clientCertificateChain`.
+
+## 0-RTT
+
+`earlyData` on `makeSessionTickets` lets the server accept 0-RTT. It is off by default. The ticket
+configuration owns the keys, so it owns the replay policy too:
+
+```ts
+import { makeSessionTickets } from "@natewong1313/tls-ts";
+
+const tickets = await makeSessionTickets({
+  keys: ticketKeys,
+  lifetimeSeconds: 3600,
+  earlyData: {
+    // The transport parameters and application settings a 0-RTT client will assume.
+    context: currentSettings,
+    // The ticket's settings must still hold, and the application must allow 0-RTT.
+    approve: ({ context }) => stillCompatible(context, currentSettings),
+    // One atomic insert that answers true only for a new key, shared by every server with these keys.
+    claim: ({ replayKey, expiresAtMillis }) =>
+      replayStore.insertIfAbsent(replayKey, expiresAtMillis),
+  },
+});
+```
+
+`context` is 0 to 1024 bytes, copied and sealed into every ticket this configuration issues.
+`approve` decides one offer and receives the context sealed in the ticket, the negotiated ALPN, the
+matched hostname and the ticket's age by the server clock. `claim` receives the verified binder of the
+selected identity as `replayKey`, and the first server millisecond at which the freshness check alone
+rejects the ClientHello as `expiresAtMillis`. Only exactly `true` accepts; the Effect API returns
+`Effect<boolean>`, the native API a `boolean` or a `Promise<boolean>`, and a native callback that throws
+or rejects declines 0-RTT and logs the cause.
+
+When the server accepts, `ServerFlight` carries `clientEarlySecret`, the client early traffic secret,
+and EncryptedExtensions carries `early_data`. When it declines, the handshake continues as an ordinary
+resumption or a full handshake and `clientEarlySecret` is absent: do not process any 0-RTT packets you
+received (RFC 9001 §4.6.2).
+
+The caller owns the replay defence, and it has to be honest about it:
+
+- `claim` must atomically record the key and answer whether it is new, in a store every server that
+  holds the ticket keys shares. A `Set` in one process only limits a replay to once per process
+  (RFC 8446 §8).
+- Keep each record until `expiresAtMillis` plus the largest clock difference between those servers,
+  because each one checks freshness by its own clock.
+- After a restart that lost the store, refuse early data for the freshness window, because the
+  ClientHello may have been recorded before it (RFC 8446 §8.2).
+- Compare the ticket's `context` in `approve`. Refuse 0-RTT if a transport limit is now lower than the
+  ticket's (RFC 9000 §7.4.1).
+- Allow only requests that are safe to replay: a client that retries can still duplicate them
+  (RFC 8446 §8).
+- Treat 0-RTT data as not forward secret, and derive no early exporter secret from it: this package
+  derives none.

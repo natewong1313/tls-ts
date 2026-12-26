@@ -1,9 +1,9 @@
 import { Array as Arr, Clock, Effect, Option, Redacted, Result } from "effect";
 import { Aead, type CryptoError, Digest, Mac, SecureRandom } from "effect/crypto";
 import { InvalidSessionTickets, malformed } from "../errors";
-import { HandshakeType } from "../wire/codes";
+import { ExtensionType, HandshakeType } from "../wire/codes";
 import { TlsReader } from "../wire/reader";
-import { join, message, u16, u32, vector } from "../wire/writer";
+import { extension, join, message, snapshot, u16, u32, vector } from "../wire/writer";
 import type { SuiteSchedule } from "./schedule";
 
 /** The longest lifetime a ticket may carry (RFC 8446 §4.6.1). */
@@ -21,14 +21,28 @@ const VERSION = Uint8Array.of(1);
 /** Bytes in the GCM tag, which `Aead` appends to every ciphertext. */
 const TAG_LENGTH = 16;
 
+/** The most bytes a caller may seal as the context that travels with a 0-RTT ticket. */
+const MAX_CONTEXT_LENGTH = 1024;
+
+/** The value a QUIC ticket's early_data extension carries, whatever the data size (RFC 9001 §4.6.1). */
+const MAX_EARLY_DATA_SIZE = 0xffffffff;
+
 /** The bytes a seal adds around the state: the AES-GCM nonce and its tag. */
 const SEAL_OVERHEAD = Aead.aes256Gcm.nonceLength + TAG_LENGTH;
 
-/** The shortest state the seal can carry: the version, the suite, a SHA-256 PSK, both times and no hostname. */
-const MIN_STATE_LENGTH = 1 + 2 + (1 + 32) + 4 + 8 + 8 + 4 + 1;
+/** The shortest state the seal can carry: the version, the suite, a SHA-256 PSK, both times, no hostname and no early data. */
+const MIN_STATE_LENGTH = 1 + 2 + (1 + 32) + 4 + 8 + 8 + 4 + 1 + 1;
 
-/** The longest state the seal can carry: a SHA-384 PSK and a 253-byte hostname (RFC 6066 §3). */
-const MAX_STATE_LENGTH = 1 + 2 + (1 + 48) + 4 + 8 + 8 + 4 + (1 + 253);
+/** The longest state the seal can carry: a SHA-384 PSK, a 253-byte hostname, a 255-byte ALPN name and a 1024-byte context. */
+const MAX_STATE_LENGTH = 1 + 2 + (1 + 48) + 4 + 8 + 8 + 4 + (1 + 253) + 1 + (1 + 255) + (2 + 1024);
+
+/** What a ticket allows about 0-RTT, sealed only in tickets that allow early data (RFC 9001 §4.6.1). */
+export interface TicketEarlyData {
+  /** The ALPN protocol the ticket's connection negotiated, which 0-RTT must share (RFC 8446 §4.2.10). */
+  readonly alpn: Uint8Array;
+  /** The caller's context, which the caller compares before accepting (RFC 9001 §4.6.3). */
+  readonly context: Uint8Array;
+}
 
 /** One ticket's state, sealed under the caller's keys. */
 export interface TicketState {
@@ -46,6 +60,8 @@ export interface TicketState {
   readonly lifetimeSeconds: number;
   /** The hostname the credential served, which a resumed handshake must share (RFC 6066 §3). */
   readonly serverName: Option.Option<string>;
+  /** What the ticket allows about 0-RTT, when the configuration allows any (RFC 8446 §4.2.10). */
+  readonly earlyData: Option.Option<TicketEarlyData>;
 }
 
 /**
@@ -60,6 +76,59 @@ export interface Resumption {
   readonly selectedIdentity: number;
   /** When the full handshake this PSK descends from completed, which caps the tickets it issues. */
   readonly establishedAtMillis: number;
+  /** When the server issued the ticket, which sets its age (RFC 8446 §8.3). */
+  readonly issuedAtMillis: number;
+  /** The value that obscures the ticket's age (RFC 8446 §4.6.1). */
+  readonly ageAdd: number;
+  /** The age the client reported, still obscured (RFC 8446 §4.2.11.1). */
+  readonly obfuscatedAge: number;
+  /** The verified binder of the selected identity, which no attacker can vary (RFC 8446 §8.2). */
+  readonly binder: Uint8Array;
+  /** What the ticket allows about 0-RTT, when it allows any. */
+  readonly earlyData: Option.Option<TicketEarlyData>;
+}
+
+/** What a caller decides about one offer of 0-RTT data (RFC 8446 §4.2.10). */
+export interface EarlyDataOffer {
+  /** The ALPN protocol this handshake negotiated (RFC 7301 §3.2). */
+  readonly protocol: Uint8Array;
+  /** The hostname the ticket's connection served, when the configuration is named. */
+  readonly serverName: Option.Option<string>;
+  /** The caller's context sealed in the ticket, which may differ from the current one. */
+  readonly context: Uint8Array;
+  /** The ticket's age by the server clock, in milliseconds. */
+  readonly ageMillis: number;
+}
+
+/** The record a caller must keep to accept one ClientHello at most once (RFC 8446 §8.2). */
+export interface EarlyDataClaim {
+  /** The verified binder of the selected identity, which no attacker can vary (RFC 8446 §8.2). */
+  readonly replayKey: Uint8Array;
+  /** The server time at which the freshness check alone rejects this ClientHello (RFC 8446 §8.3). */
+  readonly expiresAtMillis: number;
+}
+
+/**
+ * The caller's policy for 0-RTT data.
+ *
+ * `claim` must record the key and answer whether it is new in one step, and every server that holds
+ * the keys must share that record. One process alone limits a replay to once per process.
+ */
+export interface EarlyData {
+  /** Caller bytes sealed into every ticket this configuration issues, at most 1024. */
+  readonly context: Uint8Array;
+  /**
+   * Whether this offer may use 0-RTT.
+   *
+   * Only exactly `true` accepts.
+   */
+  readonly approve: (offer: EarlyDataOffer) => Effect.Effect<boolean>;
+  /**
+   * Records the replay key and answers whether this is its first use.
+   *
+   * Only exactly `true` accepts.
+   */
+  readonly claim: (claim: EarlyDataClaim) => Effect.Effect<boolean>;
 }
 
 /**
@@ -88,6 +157,12 @@ export interface SessionTicketsOptions {
    * Omit it for 2.
    */
   readonly count?: number;
+  /**
+   * Accepts 0-RTT data, with the caller's approval and replay policy.
+   *
+   * Omit it to answer every `early_data` offer with a 1-RTT handshake.
+   */
+  readonly earlyData?: EarlyData;
 }
 
 /** What a connection reads of a checked ticket configuration. */
@@ -95,6 +170,7 @@ interface SessionTicketsConfig {
   readonly keys: Arr.NonEmptyArray<Aead.Key<Aead.AesGcm>>;
   readonly lifetimeSeconds: number;
   readonly count: number;
+  readonly earlyData: Option.Option<EarlyData>;
 }
 
 const SessionTicketsId: unique symbol = Symbol("tls-ts/SessionTickets");
@@ -114,6 +190,8 @@ export interface TicketContext {
   readonly suite: SuiteSchedule;
   /** The hostname the credential serves, when the configuration is named. */
   readonly serverName: Option.Option<string>;
+  /** The ALPN protocol this connection negotiated, which a 0-RTT ticket seals (RFC 8446 §4.2.10). */
+  readonly protocol: Uint8Array;
   /** Derives resumption_master_secret from the transcript hash through the client Finished (RFC 8446 §7.1). */
   readonly masterSecret: (
     transcriptHash: Uint8Array,
@@ -158,6 +236,13 @@ const optionalName = (name: Option.Option<string>) =>
     onSome: (value) => vector(1, new TextEncoder().encode(value)),
   });
 
+/** Writes what a ticket allows about 0-RTT, where a zero flag records none. */
+const encodeEarlyData = (earlyData: Option.Option<TicketEarlyData>) =>
+  Option.match(earlyData, {
+    onNone: () => Uint8Array.of(0),
+    onSome: ({ alpn, context }) => join(Uint8Array.of(1), vector(1, alpn), vector(2, context)),
+  });
+
 /** Writes the state a ticket seals, which only the caller's key reveals. */
 const encodeState = ({
   suite,
@@ -167,6 +252,7 @@ const encodeState = ({
   establishedAtMillis,
   lifetimeSeconds,
   serverName,
+  earlyData,
 }: TicketState) =>
   join(
     VERSION,
@@ -177,6 +263,7 @@ const encodeState = ({
     u64(establishedAtMillis),
     u32(lifetimeSeconds),
     optionalName(serverName),
+    encodeEarlyData(earlyData),
   );
 
 /** Milliseconds since the Unix epoch, from an eight-byte big-endian value. */
@@ -188,6 +275,17 @@ const readOptionalName = (cursor: TlsReader) =>
   Result.map(cursor.readField(1), ({ bytes }) =>
     bytes.length === 0 ? Option.none<string>() : Option.some(new TextDecoder().decode(bytes)),
   );
+
+/** Reads what a ticket allows about 0-RTT, where a zero flag records none (RFC 9001 §4.6.1). */
+const readEarlyData = (cursor: TlsReader) =>
+  Result.gen(function* () {
+    const flag = yield* cursor.readUint(1);
+    if (flag === 0) return Option.none<TicketEarlyData>();
+    if (flag !== 1) return yield* malformed(`Unknown ticket early data flag ${flag}.`);
+    const alpn = yield* cursor.readField(1, 1, 255);
+    const context = yield* cursor.readField(2, 0, MAX_CONTEXT_LENGTH);
+    return Option.some<TicketEarlyData>({ alpn: alpn.bytes, context: context.bytes });
+  });
 
 /** Reads the state a ticket seals, which a version or a field this server did not write fails. */
 const readState = (plaintext: Uint8Array) =>
@@ -204,6 +302,7 @@ const readState = (plaintext: Uint8Array) =>
     const establishedAtMillis = yield* readMillis(cursor);
     const lifetimeSeconds = yield* cursor.readUint32();
     const serverName = yield* readOptionalName(cursor);
+    const earlyData = yield* readEarlyData(cursor);
     yield* cursor.end();
     return {
       suite,
@@ -213,6 +312,7 @@ const readState = (plaintext: Uint8Array) =>
       establishedAtMillis,
       lifetimeSeconds,
       serverName,
+      earlyData,
     };
   });
 
@@ -231,12 +331,18 @@ const stateOf = (plaintext: Uint8Array): Option.Option<TicketState> =>
 export const isTicketLength = (length: number) =>
   length >= SEAL_OVERHEAD + MIN_STATE_LENGTH && length <= SEAL_OVERHEAD + MAX_STATE_LENGTH;
 
-/** Encodes one NewSessionTicket, with no extensions, so it offers no early data (RFC 8446 §4.6.1). */
+/**
+ * Encodes one NewSessionTicket (RFC 8446 §4.6.1).
+ *
+ * A ticket that allows 0-RTT carries the early_data extension with the QUIC sentinel size; every
+ * other ticket carries none (RFC 9001 §4.6.1).
+ */
 const newSessionTicket = (
   lifetimeSeconds: number,
   ageAdd: number,
   nonce: Uint8Array,
   ticket: Uint8Array,
+  earlyData: boolean,
 ) =>
   message(
     HandshakeType.NewSessionTicket,
@@ -244,7 +350,7 @@ const newSessionTicket = (
     u32(ageAdd),
     vector(1, nonce),
     vector(2, ticket),
-    vector(2),
+    earlyData ? vector(2, extension(ExtensionType.EarlyData, u32(MAX_EARLY_DATA_SIZE))) : vector(2),
   );
 
 /** A fresh random 32-bit value, as ticket_age_add must be (RFC 8446 §4.6.1). */
@@ -264,12 +370,18 @@ const seal = Effect.fnUntraced(function* (key: Aead.Key<Aead.AesGcm>, state: Tic
 /**
  * Checks and copies a ticket configuration. Call it once per key set, before serving.
  *
- * A key that is not 32 bytes, a lifetime outside 1 to 604800 seconds, or a count outside 1 to 8
- * fails with `InvalidSessionTickets`, which never carries key bytes.
+ * A key that is not 32 bytes, a lifetime outside 1 to 604800 seconds, a count outside 1 to 8, or an
+ * early data context longer than 1024 bytes fails with `InvalidSessionTickets`, which never carries
+ * key bytes.
  */
 export const makeSessionTickets = Effect.fn("Tls.makeSessionTickets")(function* (
   options: SessionTicketsOptions,
 ) {
+  const earlyData = Option.map(Option.fromUndefinedOr(options.earlyData), (policy): EarlyData => ({
+    context: snapshot(policy.context),
+    approve: (offer) => policy.approve(offer),
+    claim: (record) => policy.claim(record),
+  }));
   const keys = yield* Effect.forEach(options.keys, (key) =>
     Aead.key(Aead.aes256Gcm, Redacted.value(key)),
   ).pipe(Effect.catchTag("CryptoError", () => Effect.fail(invalid("every key must be 32 bytes."))));
@@ -285,14 +397,21 @@ export const makeSessionTickets = Effect.fn("Tls.makeSessionTickets")(function* 
   if (!Number.isInteger(count) || count < 1 || count > MAX_COUNT) {
     return yield* invalid(`the count must be 1 to ${MAX_COUNT}.`);
   }
+  if (Option.exists(earlyData, ({ context }) => context.length > MAX_CONTEXT_LENGTH)) {
+    return yield* invalid(`the early data context must be 0 to ${MAX_CONTEXT_LENGTH} bytes.`);
+  }
   const config: SessionTicketsConfig = {
     keys,
     lifetimeSeconds: options.lifetimeSeconds,
     count,
+    earlyData,
   };
   const tickets: SessionTickets = Object.freeze({ [SessionTicketsId]: Object.freeze(config) });
   return tickets;
 });
+
+/** The 0-RTT policy a ticket configuration carries, or none when it accepts no early data. */
+export const earlyDataPolicy = (tickets: SessionTickets) => tickets[SessionTicketsId].earlyData;
 
 /** The plaintext the first configured key opens the identity to, or none when no key opens it. */
 const openWithAnyKey = Effect.fnUntraced(function* (
@@ -345,8 +464,8 @@ const ticketLifetime = (configured: number, establishedAtMillis: number, issuedA
 
 /** Issues one ticket, with `nonce` as the ticket_nonce RFC 8446 §4.6.1 asks to be distinct. */
 const issueTicket = Effect.fnUntraced(function* (
-  { keys }: SessionTicketsConfig,
-  { suite, serverName }: TicketContext,
+  { keys, earlyData }: SessionTicketsConfig,
+  { suite, serverName, protocol }: TicketContext,
   times: TicketTimes,
   resumptionMasterSecret: Uint8Array,
   nonce: Uint8Array,
@@ -358,8 +477,15 @@ const issueTicket = Effect.fnUntraced(function* (
     ageAdd,
     ...times,
     serverName,
+    earlyData: Option.map(earlyData, ({ context }) => ({ alpn: protocol, context })),
   };
-  return newSessionTicket(times.lifetimeSeconds, ageAdd, nonce, yield* seal(keys[0], state));
+  return newSessionTicket(
+    times.lifetimeSeconds,
+    ageAdd,
+    nonce,
+    yield* seal(keys[0], state),
+    Option.isSome(earlyData),
+  );
 });
 
 /**

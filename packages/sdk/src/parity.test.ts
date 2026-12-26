@@ -27,7 +27,10 @@ import {
 import { ed25519Credentials } from "../../core/src/testing/credentials";
 import { decodeTicket } from "../../core/src/testing/session-ticket";
 import {
+  clientEarlyTrafficSecret,
+  EARLY_DATA,
   messages,
+  obfuscatedAge,
   pskHello,
   pskProof,
   readServerHello,
@@ -37,6 +40,9 @@ import {
 import {
   type ConnectionEvent as EffectEvent,
   createServerConnection as createEffectConnection,
+  type EarlyData as EffectEarlyData,
+  type EarlyDataClaim as EffectEarlyDataClaim,
+  type EarlyDataOffer as EffectEarlyDataOffer,
   InvalidServerIdentity as EffectInvalidServerIdentity,
   makeServerIdentity as makeEffectIdentity,
   makeSessionTickets as makeEffectTickets,
@@ -50,6 +56,9 @@ import {
   type ConnectionEvent as NativeEvent,
   createServerConnection as createNativeConnection,
   CipherSuite,
+  type EarlyData as NativeEarlyData,
+  type EarlyDataClaim as NativeEarlyDataClaim,
+  type EarlyDataOffer as NativeEarlyDataOffer,
   InvalidServerIdentity,
   makeServerIdentity as makeNativeIdentity,
   makeSessionTickets as makeNativeTickets,
@@ -807,4 +816,304 @@ it("fails a native verifier that throws, rejects or returns no verdict with inte
     );
     expect((await session.output()).length).toBe(0);
   }
+});
+
+/** The caller's context every 0-RTT ticket here seals. */
+const EARLY_CONTEXT = Uint8Array.of(1, 2, 3);
+
+/** The parts of a 0-RTT offer both SDKs report. */
+interface OfferView {
+  readonly protocol: Uint8Array;
+  readonly serverName: string | undefined;
+  readonly context: Uint8Array;
+  readonly ageMillis: number;
+}
+
+/** The parts of a replay record both SDKs report. */
+interface ClaimView {
+  readonly replayKey: Uint8Array;
+  readonly expiresAtMillis: number;
+}
+
+/** Starts one connection from a ticket configuration both connections share. */
+type SessionFactory = () => Promise<Session>;
+
+/** A native ticket configuration that accepts 0-RTT with the given callbacks. */
+const nativeEarlySessions = async (
+  setup: Fixture,
+  policy: {
+    readonly approve: (offer: OfferView) => boolean | Promise<boolean>;
+    readonly claim: (record: ClaimView) => boolean | Promise<boolean>;
+  },
+): Promise<SessionFactory> => {
+  const identity = await makeNativeIdentity({
+    certificateChain: setup.credentials.certificateChain,
+    privateKey: setup.cryptoKey,
+    protocols: protocols(),
+  });
+  const earlyData: NativeEarlyData = {
+    context: EARLY_CONTEXT.slice(),
+    approve: (offer: NativeEarlyDataOffer) => policy.approve({ ...offer }),
+    claim: (record: NativeEarlyDataClaim) => policy.claim(record),
+  };
+  const tickets = await makeNativeTickets({
+    keys: [TICKET_KEY.slice()],
+    lifetimeSeconds: TICKET_LIFETIME,
+    earlyData,
+  });
+  return async () => {
+    const connection = createNativeConnection(identity, SERVER_PARAMETERS.slice(), { tickets });
+    return {
+      read: (message) => connection.read(message),
+      output: async () => connection.output(),
+    };
+  };
+};
+
+/** An Effect ticket configuration that accepts 0-RTT with the given callbacks. */
+const effectEarlySessions = async (
+  setup: Fixture,
+  policy: {
+    readonly approve: (offer: EffectEarlyDataOffer) => Effect.Effect<boolean>;
+    readonly claim: (record: EffectEarlyDataClaim) => Effect.Effect<boolean>;
+  },
+): Promise<SessionFactory> => {
+  const identity = await Effect.runPromise(
+    makeEffectIdentity({
+      certificateChain: setup.credentials.certificateChain,
+      privateKey: setup.credentials.privateKey,
+      protocols: protocols(),
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const earlyData: EffectEarlyData = {
+    context: EARLY_CONTEXT.slice(),
+    approve: policy.approve,
+    claim: policy.claim,
+  };
+  const tickets = await Effect.runPromise(
+    makeEffectTickets({
+      keys: [Redacted.make(TICKET_KEY.slice())],
+      lifetimeSeconds: TICKET_LIFETIME,
+      earlyData,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  return async () => {
+    const connection = createEffectConnection(identity, SERVER_PARAMETERS.slice(), { tickets });
+    return {
+      read: (message) => Effect.runPromise(connection.read(message).pipe(Effect.provide(tlsLayer))),
+      output: () => Effect.runPromise(connection.output),
+    };
+  };
+};
+
+/** The client early secret a flight reports, whichever way its SDK says it. */
+const earlySecretOf = (
+  value: Secret<Uint8Array> | Option.Option<Redacted.Redacted<Uint8Array>> | undefined,
+): Uint8Array | undefined => {
+  if (value === undefined) return undefined;
+  if (!Option.isOption(value)) return value.value();
+  return Option.getOrUndefined(Option.map(value, Redacted.value));
+};
+
+/** A ClientHello that offers `PSK_DHE_KE`, which a ticket-issuing handshake needs. */
+const ticketHello = (setup: Fixture) =>
+  hello([X25519], [[X25519, setup.client.key]], undefined, undefined, [PSK_DHE_KE]);
+
+/** Runs a full handshake, and returns the ticket a client may resume with. */
+const issuedTicket = async (session: Session, setup: Fixture) => {
+  const firstHello = ticketHello(setup);
+  await session.read(firstHello);
+  const firstFlight = lastFlight(await session.output());
+  const firstProof = await Effect.runPromise(
+    pskProof({
+      hash: HASH,
+      psk: Option.none(),
+      client: setup.client,
+      serverShare: readServerHello(firstFlight.initial).keyShare,
+      before: [firstHello],
+      initial: firstFlight.initial,
+      handshake: firstFlight.handshake,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  await session.read(firstProof.finished);
+  const issued = decodeTicket(onlyComplete(await session.output()).sessionTickets[0]);
+  const secret = await Effect.runPromise(
+    resumptionMasterSecret(
+      HASH,
+      firstProof.masterSecret,
+      firstHello,
+      firstFlight.initial,
+      firstFlight.handshake,
+      firstProof.finished,
+    ).pipe(Effect.provide(tlsLayer)),
+  );
+  return {
+    ticket: issued.ticket,
+    psk: await Effect.runPromise(
+      resumptionPsk(HASH, secret, issued.nonce).pipe(Effect.provide(tlsLayer)),
+    ),
+    ageAdd: issued.ageAdd,
+  };
+};
+
+/** One session's two handshakes, up to the flight that answers the 0-RTT offer. */
+const earlyFlight = async (connect: SessionFactory, setup: Fixture) => {
+  const { ticket, psk, ageAdd } = await issuedTicket(await connect(), setup);
+  const side = await Effect.runPromise(makeClient(X25519).pipe(Effect.provide(tlsLayer)));
+  const offered = await Effect.runPromise(
+    pskHello({
+      groups: [X25519],
+      shares: [[X25519, side.key]],
+      identities: [{ identity: ticket, psk, age: obfuscatedAge(0, ageAdd) }],
+      hash: HASH,
+      extra: [EARLY_DATA],
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const session = await connect();
+  await session.read(offered.message);
+  const flight = lastFlight(await session.output());
+  const proof = await Effect.runPromise(
+    pskProof({
+      hash: HASH,
+      psk: Option.some(psk),
+      client: side,
+      serverShare: readServerHello(flight.initial).keyShare,
+      before: [offered.message],
+      initial: flight.initial,
+      handshake: flight.handshake,
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const early = await Effect.runPromise(
+    clientEarlyTrafficSecret(HASH, psk, offered.message).pipe(Effect.provide(tlsLayer)),
+  );
+  return { session, offered, flight, proof, early };
+};
+
+/** One session's 0-RTT outcome, reduced to the parts both SDKs must report the same. */
+const earlyDataIn = async (connect: SessionFactory, setup: Fixture) => {
+  const { session, flight, proof, early } = await earlyFlight(connect, setup);
+  const reported = earlySecretOf(flight.clientEarlySecret);
+  if (reported !== undefined) expect(reported).toEqual(early);
+  await session.read(proof.finished);
+  onlyComplete(await session.output());
+  return {
+    accepted: reported !== undefined,
+    types: messages(flight.handshake).map(({ type }) => type),
+    resumed: flight.resumed,
+  };
+};
+
+it("accepts 0-RTT and reports the same client early secret in both SDKs", async () => {
+  const setup = await fixture();
+  const offers: OfferView[] = [];
+  const claims: ClaimView[] = [];
+  const approve = (offer: OfferView) => {
+    offers.push(offer);
+    return true;
+  };
+  const claim = (record: ClaimView) => {
+    claims.push(record);
+    return true;
+  };
+  const native = await earlyDataIn(await nativeEarlySessions(setup, { approve, claim }), setup);
+  const effect = await earlyDataIn(
+    await effectEarlySessions(setup, {
+      approve: (offer) =>
+        Effect.sync(() =>
+          approve({ ...offer, serverName: Option.getOrUndefined(offer.serverName) }),
+        ),
+      claim: (record) => Effect.sync(() => claim(record)),
+    }),
+    setup,
+  );
+  expect(native.accepted).toBe(true);
+  expect(native.types).toEqual([8, 20]);
+  expect(native).toEqual(effect);
+  expect(offers).toHaveLength(2);
+  expect(offers[0]).toMatchObject({ protocol: h3, serverName: undefined, context: EARLY_CONTEXT });
+  expect(claims).toHaveLength(2);
+  expect(claims[0].replayKey).toHaveLength(32);
+});
+
+it("declines 0-RTT the same way in both SDKs when the policy refuses", async () => {
+  const setup = await fixture();
+  const native = await earlyDataIn(
+    await nativeEarlySessions(setup, { approve: () => false, claim: () => true }),
+    setup,
+  );
+  const effect = await earlyDataIn(
+    await effectEarlySessions(setup, {
+      approve: () => Effect.succeed(false),
+      claim: () => Effect.succeed(true),
+    }),
+    setup,
+  );
+  expect(native.accepted).toBe(false);
+  expect(native.resumed).toBe(true);
+  expect(native).toEqual(effect);
+});
+
+it("declines a native 0-RTT callback that throws, rejects or returns no boolean", async () => {
+  const setup = await fixture();
+  // oxlint-disable-next-line typescript/consistent-type-assertions, typescript/no-unsafe-type-assertion -- An untyped JavaScript callback can return anything.
+  const anything = (() => undefined) as unknown as () => boolean;
+  const callbacks: readonly (() => boolean | Promise<boolean>)[] = [
+    () => {
+      throw new Error("the callback threw");
+    },
+    async () => {
+      throw new Error("the callback rejected");
+    },
+    anything,
+  ];
+  for (const callback of callbacks) {
+    const asApprover = await earlyDataIn(
+      await nativeEarlySessions(setup, { approve: callback, claim: () => true }),
+      setup,
+    );
+    expect(asApprover.accepted).toBe(false);
+    expect(asApprover.resumed).toBe(true);
+    const asClaim = await earlyDataIn(
+      await nativeEarlySessions(setup, { approve: () => true, claim: callback }),
+      setup,
+    );
+    expect(asClaim.accepted).toBe(false);
+    expect(asClaim.resumed).toBe(true);
+  }
+});
+
+it("keeps a native client early secret out of strings and JSON", async () => {
+  const setup = await fixture();
+  const { flight } = await earlyFlight(
+    await nativeEarlySessions(setup, { approve: () => true, claim: () => true }),
+    setup,
+  );
+  const secret = flight.clientEarlySecret;
+  if (!(secret instanceof Secret)) throw new TypeError("Expected a native accepted flight.");
+  expect(String(secret)).toBe("[redacted]");
+  expect(JSON.stringify(secret)).toBe('"[redacted]"');
+  expect(JSON.stringify(flight)).not.toContain([...secret.value()].join(","));
+});
+
+it("leaves an Effect 0-RTT callback that dies a defect", async () => {
+  const setup = await fixture();
+  const connect = await effectEarlySessions(setup, {
+    approve: () => Effect.die(new Error("the approver died")),
+    claim: () => Effect.succeed(true),
+  });
+  const { ticket, psk, ageAdd } = await issuedTicket(await connect(), setup);
+  const side = await Effect.runPromise(makeClient(X25519).pipe(Effect.provide(tlsLayer)));
+  const offered = await Effect.runPromise(
+    pskHello({
+      groups: [X25519],
+      shares: [[X25519, side.key]],
+      identities: [{ identity: ticket, psk, age: obfuscatedAge(0, ageAdd) }],
+      hash: HASH,
+      extra: [EARLY_DATA],
+    }).pipe(Effect.provide(tlsLayer)),
+  );
+  const session = await connect();
+  const error = await raised(() => session.read(offered.message));
+  expect(error).toBeInstanceOf(Error);
+  expect(error).toMatchObject({ message: "the approver died" });
 });

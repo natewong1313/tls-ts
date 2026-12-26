@@ -202,6 +202,19 @@ it("reports an invalid ticket configuration as a native error", async () => {
     name: "InvalidSessionTickets",
     message: "Cannot issue session tickets: every key must be 32 bytes.",
   });
+  const longContext = makeSessionTickets({
+    keys: [new Uint8Array(32)],
+    lifetimeSeconds: 3600,
+    earlyData: {
+      context: new Uint8Array(1025),
+      approve: () => true,
+      claim: () => true,
+    },
+  });
+  await expect(longContext).rejects.toBeInstanceOf(InvalidSessionTickets);
+  await expect(longContext).rejects.toMatchObject({
+    message: "Cannot issue session tickets: the early data context must be 0 to 1024 bytes.",
+  });
 });
 
 it("accepts X25519MLKEM768 and rejects a group list it cannot serve", async () => {

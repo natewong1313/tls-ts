@@ -125,6 +125,7 @@ const readyFields = (key: Uint8Array, pskDheKe: boolean, psk = Option.none<PskOf
     serverName: Option.none(),
     pskDheKe,
     psk,
+    earlyData: false,
   });
 
 /** The offer a retried ClientHello that keeps the identity `psk` wrote must produce. */
@@ -176,6 +177,7 @@ it.effect("retries for a group both endpoints support, and fails when they share
               serverName: Option.none(),
               pskDheKe: false,
               psk: Option.none(),
+              earlyData: false,
             }),
           );
         } else if (mutual.length > 0) {
@@ -281,6 +283,7 @@ it("keeps the credential chosen from the first ClientHello", () => {
       serverName: Option.none(),
       pskDheKe: false,
       psk: Option.none(),
+      earlyData: false,
     }),
   );
 });

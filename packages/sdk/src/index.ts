@@ -6,6 +6,8 @@ import {
   type ClientAuthentication as EffectClientAuthentication,
   ConnectionEvent as EffectConnectionEvent,
   createServerConnection as createEffectConnection,
+  type EarlyData as EffectEarlyData,
+  type EarlyDataOffer as EffectEarlyDataOffer,
   type ServerIdentity as EffectServerIdentity,
   type InvalidServerIdentity as EffectInvalidServerIdentity,
   type InvalidSessionTickets as EffectInvalidSessionTickets,
@@ -100,6 +102,12 @@ export interface ServerFlightEvent {
   readonly serverApplicationSecret: Secret<Uint8Array>;
   /** Whether the client's PSK was accepted, so this flight carries no certificate (RFC 8446 §4.4.2). */
   readonly resumed: boolean;
+  /**
+   * Protects the client's 0-RTT packets, `undefined` unless the server accepted early data.
+   *
+   * When it is `undefined`, discard any 0-RTT packets you received (RFC 9001 §4.6.2).
+   */
+  readonly clientEarlySecret: Secret<Uint8Array> | undefined;
 }
 
 /** The handshake is complete, and the client's 1-RTT secret is ready. */
@@ -407,6 +415,54 @@ const coreIdentity = (identity: ServerIdentity) => {
 };
 
 /**
+ * What a caller decides about one offer of 0-RTT data (RFC 8446 §4.2.10).
+ *
+ * `serverName` is the hostname the ticket's connection served, or `undefined` when the configuration
+ * is not named.
+ */
+export interface EarlyDataOffer {
+  /** The ALPN protocol this handshake negotiated (RFC 7301 §3.2). */
+  readonly protocol: Uint8Array;
+  readonly serverName: string | undefined;
+  /** The caller's context sealed in the ticket, which may differ from the current one. */
+  readonly context: Uint8Array;
+  /** The ticket's age by the server clock, in milliseconds. */
+  readonly ageMillis: number;
+}
+
+/** The record a caller must keep to accept one ClientHello at most once (RFC 8446 §8.2). */
+export interface EarlyDataClaim {
+  /** The verified binder of the selected identity, which no attacker can vary (RFC 8446 §8.2). */
+  readonly replayKey: Uint8Array;
+  /** The server time at which the freshness check alone rejects this ClientHello (RFC 8446 §8.3). */
+  readonly expiresAtMillis: number;
+}
+
+/**
+ * The caller's policy for 0-RTT data.
+ *
+ * `claim` must record the key and answer whether it is new in one step, and every server that holds
+ * the keys must share that record. One process alone limits a replay to once per process.
+ */
+export interface EarlyData {
+  /** Caller bytes sealed into every ticket this configuration issues, at most 1024. */
+  readonly context: Uint8Array;
+  /**
+   * Whether this offer may use 0-RTT. Only exactly `true` accepts.
+   *
+   * A callback that throws, rejects or returns anything else declines early data, and the handshake
+   * continues as an ordinary resumption. What it threw is logged.
+   */
+  readonly approve: (offer: EarlyDataOffer) => boolean | Promise<boolean>;
+  /**
+   * Records the replay key and answers whether this is its first use.
+   *
+   * Only exactly `true` accepts, and a callback that throws or rejects declines early data.
+   */
+  readonly claim: (claim: EarlyDataClaim) => boolean | Promise<boolean>;
+}
+
+/**
  * What a caller chooses about the tickets a server issues and accepts.
  *
  * The server keeps no ticket state: each ticket carries its own state, sealed with the caller's
@@ -432,7 +488,49 @@ export interface SessionTicketsOptions {
    * Omit it for 2.
    */
   readonly count?: number;
+  /**
+   * Accepts 0-RTT data, with the caller's approval and replay policy.
+   *
+   * Omit it to answer every `early_data` offer with a 1-RTT handshake.
+   */
+  readonly earlyData?: EarlyData;
 }
+
+/** A native early data callback that threw or rejected; it declines 0-RTT and logs the cause. */
+class EarlyDataCallbackFailure {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    this.cause = cause;
+  }
+}
+
+/** Runs a native callback, where only exactly `true` accepts and a throw or rejection declines. */
+const answered = (run: () => boolean | Promise<boolean>, message: string) =>
+  Effect.tryPromise({
+    try: async () => (await run()) === true,
+    catch: (cause) => new EarlyDataCallbackFailure(cause),
+  }).pipe(
+    Effect.tapError(({ cause }) => Effect.logError(message, cause)),
+    Effect.orElseSucceed(() => false),
+  );
+
+/** Wraps a native policy in the Effect one the core reads. */
+const coreEarlyData = (policy: EarlyData): EffectEarlyData => ({
+  context: Uint8Array.from(policy.context),
+  approve: (offer: EffectEarlyDataOffer) =>
+    answered(
+      () =>
+        policy.approve({
+          protocol: offer.protocol,
+          serverName: Option.getOrUndefined(offer.serverName),
+          context: offer.context,
+          ageMillis: offer.ageMillis,
+        }),
+      "The early data approver failed.",
+    ),
+  claim: (record) => answered(() => policy.claim(record), "The early data claim failed."),
+});
 
 const ticketsBrand: unique symbol = Symbol("tls-ts.SessionTickets");
 
@@ -454,18 +552,20 @@ const nativeTicketsError = ({ message }: EffectInvalidSessionTickets) =>
 /**
  * Checks and copies a ticket configuration. Call it once per key set, before serving.
  *
- * A key that is not 32 bytes, a lifetime outside 1 to 604800 seconds, or a count outside 1 to 8 is
- * an `InvalidSessionTickets`.
+ * A key that is not 32 bytes, a lifetime outside 1 to 604800 seconds, a count outside 1 to 8, or an
+ * early data context longer than 1024 bytes is an `InvalidSessionTickets`.
  */
 export const makeSessionTickets = async (
   options: SessionTicketsOptions,
 ): Promise<SessionTickets> => {
   const keys = options.keys.map((key) => Redacted.make(Uint8Array.from(key)));
+  const earlyData = options.earlyData === undefined ? undefined : coreEarlyData(options.earlyData);
   const config = await runtime.runPromise(
     makeEffectTickets({
       keys,
       lifetimeSeconds: options.lifetimeSeconds,
       ...(options.count === undefined ? {} : { count: options.count }),
+      ...(earlyData === undefined ? {} : { earlyData }),
     }).pipe(
       Effect.catchTags({
         InvalidSessionTickets: (error) => Effect.fail(nativeTicketsError(error)),
@@ -484,6 +584,10 @@ const coreTickets = (tickets: SessionTickets) => {
   return core;
 };
 
+/** Wraps a redacted core secret in the native `Secret` type. */
+const nativeSecret = <T>(secret: Redacted.Redacted<T>): Secret<T> =>
+  new Secret<T>(Redacted.value(secret));
+
 /** Maps one core event, turning each redacted secret into a `Secret`. */
 const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
   EffectConnectionEvent.$match(event, {
@@ -501,22 +605,24 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       handshakeSecrets,
       serverApplicationSecret,
       resumed,
+      clientEarlySecret,
     }): ServerFlightEvent => ({
       initial,
       handshake,
       cipherSuite,
       protocol,
       peerTransportParameters,
-      handshakeSecrets: new Secret<TrafficSecrets>(Redacted.value(handshakeSecrets)),
-      serverApplicationSecret: new Secret<Uint8Array>(Redacted.value(serverApplicationSecret)),
+      handshakeSecrets: nativeSecret(handshakeSecrets),
+      serverApplicationSecret: nativeSecret(serverApplicationSecret),
       resumed,
+      clientEarlySecret: Option.getOrUndefined(Option.map(clientEarlySecret, nativeSecret)),
     }),
     Complete: ({
       clientApplicationSecret,
       sessionTickets,
       clientCertificateChain,
     }): CompleteEvent => ({
-      clientApplicationSecret: new Secret<Uint8Array>(Redacted.value(clientApplicationSecret)),
+      clientApplicationSecret: nativeSecret(clientApplicationSecret),
       sessionTickets,
       clientCertificateChain: Option.getOrUndefined(clientCertificateChain),
     }),

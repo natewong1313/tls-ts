@@ -76,9 +76,11 @@ const config = (keys: readonly Uint8Array[] = [KEY]) =>
 const context = (
   suite: SuiteSchedule = AES128,
   serverName: Option.Option<string> = Option.none(),
+  protocol: Uint8Array = Uint8Array.of(1),
 ): TicketContext => ({
   suite,
   serverName,
+  protocol,
   masterSecret: () => Effect.succeed(MASTER_SECRET),
   transcript: new Uint8Array(),
 });
@@ -95,17 +97,19 @@ const mint = Effect.fnUntraced(function* ({
   suite = AES128,
   serverName = Option.none<string>(),
   now = NOW,
+  protocol = Uint8Array.of(1),
   tickets = config(),
 }: {
   readonly suite?: SuiteSchedule;
   readonly serverName?: Option.Option<string>;
   readonly now?: number;
+  readonly protocol?: Uint8Array;
   readonly tickets?: Effect.Effect<SessionTickets, InvalidSessionTickets>;
 } = {}) {
   const issued = yield* tickets;
   const messages = yield* ticketIssuer(
     issued,
-    context(suite, serverName),
+    context(suite, serverName, protocol),
     Option.none(),
   )(wrongFinished()).pipe(Effect.provideService(Clock.Clock, clockAt(now)));
   const { ticket, nonce } = decodeTicket(messages[0]);
@@ -303,9 +307,19 @@ it.effect("resumes a ticket this server sealed", () =>
   Effect.gen(function* () {
     const { ticket, psk, config: tickets } = yield* mint();
     const { psks, truncated } = yield* offer([{ identity: ticket, psk }]);
-    expect(
-      yield* acceptPsk(Option.some(tickets), request(psks, truncated), new Uint8Array()),
-    ).toEqual(Option.some({ psk, selectedIdentity: 0, establishedAtMillis: NOW }));
+    const resumed = yield* acceptPsk(
+      Option.some(tickets),
+      request(psks, truncated),
+      new Uint8Array(),
+    );
+    expect(resumed).toMatchObject(
+      Option.some({ psk, selectedIdentity: 0, establishedAtMillis: NOW }),
+    );
+    const value = Option.getOrThrow(resumed);
+    expect(value.issuedAtMillis).toBe(NOW);
+    expect(value.obfuscatedAge).toBe(0);
+    expect(value.binder).toEqual(psks.binders[0]);
+    expect(value.earlyData).toEqual(Option.none());
   }).pipe(Effect.provide(tlsLayer)),
 );
 
@@ -333,7 +347,7 @@ it.effect("selects the second identity when the first is not this server's", () 
     ]);
     expect(
       yield* acceptPsk(Option.some(tickets), request(psks, truncated), new Uint8Array()),
-    ).toEqual(Option.some({ psk, selectedIdentity: 1, establishedAtMillis: NOW }));
+    ).toMatchObject(Option.some({ psk, selectedIdentity: 1, establishedAtMillis: NOW }));
   }).pipe(Effect.provide(tlsLayer)),
 );
 
@@ -355,7 +369,7 @@ it.effect("tries at most eight identities, so a long list cannot spend unbounded
         request(early.psks, early.truncated),
         new Uint8Array(),
       ),
-    ).toEqual(Option.some({ psk, selectedIdentity: 7, establishedAtMillis: NOW }));
+    ).toMatchObject(Option.some({ psk, selectedIdentity: 7, establishedAtMillis: NOW }));
   }).pipe(Effect.provide(tlsLayer)),
 );
 
@@ -464,7 +478,7 @@ it.effect("expires a ticket once the clock passes its lifetime, and not before",
         request(psks, truncated),
         new Uint8Array(),
       ).pipe(Effect.provideService(Clock.Clock, clockAt(now)));
-      expect(accepted, name).toEqual(
+      expect(accepted, name).toMatchObject(
         resumes
           ? Option.some({ psk, selectedIdentity: 0, establishedAtMillis: NOW })
           : Option.none(),
@@ -517,7 +531,21 @@ it.effect("writes tickets at exactly the lengths the seal accepts, and nothing o
   Effect.gen(function* () {
     const longestName = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}`;
     const smallest = yield* mint();
-    const largest = yield* mint({ suite: AES256, serverName: Option.some(longestName) });
+    const largest = yield* mint({
+      suite: AES256,
+      serverName: Option.some(longestName),
+      protocol: new Uint8Array(255).fill(7),
+      tickets: makeSessionTickets({
+        keys: [Redacted.make(KEY.slice())],
+        lifetimeSeconds: 3600,
+        count: 1,
+        earlyData: {
+          context: new Uint8Array(1024),
+          approve: () => Effect.succeed(true),
+          claim: () => Effect.succeed(true),
+        },
+      }),
+    });
     expect(isTicketLength(smallest.ticket.length)).toBe(true);
     expect(isTicketLength(smallest.ticket.length - 1)).toBe(false);
     expect(isTicketLength(largest.ticket.length)).toBe(true);

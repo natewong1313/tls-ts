@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Bytes, Clock, Data, Effect, Layer, Option, Redacted } from "effect";
+import { Arbitrary, Bytes, Clock, Data, Effect, Layer, Option, Redacted } from "effect";
 import { Aead, CryptoError } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import {
@@ -20,8 +20,9 @@ import { type Extension, h3 } from "../testing/client-hello";
 import { ed25519Credentials } from "../testing/credentials";
 import { cursor, decodeTicket } from "../testing/session-ticket";
 import { CipherSuite } from "../wire/codes";
+import { checkProperty, byteString, integer, pick } from "../testing/arbitraries";
 import { suiteFor, type SuiteSchedule } from "./schedule";
-import { type Resumption, ticketIssuer, type TicketContext } from "./session-ticket";
+import { type Resumption, openTicket, ticketIssuer, type TicketContext } from "./session-ticket";
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
@@ -66,6 +67,7 @@ interface SealedState {
   readonly establishedAtMillis: number;
   readonly lifetimeSeconds: number;
   readonly serverName: Uint8Array;
+  readonly earlyData: Option.Option<{ readonly alpn: Uint8Array; readonly context: Uint8Array }>;
 }
 
 const readState = (plaintext: Uint8Array): SealedState => {
@@ -78,6 +80,12 @@ const readState = (plaintext: Uint8Array): SealedState => {
   const establishedAtMillis = at.uint(4) * 2 ** 32 + at.uint(4);
   const lifetimeSeconds = at.uint(4);
   const serverName = at.take(at.uint(1));
+  const flag = at.uint(1);
+  if (flag > 1) throw new TypeError(`Unknown early data flag ${flag}.`);
+  const earlyData =
+    flag === 0
+      ? Option.none<{ alpn: Uint8Array; context: Uint8Array }>()
+      : Option.some({ alpn: at.take(at.uint(1)), context: at.take(at.uint(2)) });
   if (!at.done) throw new TypeError("The sealed state has trailing bytes.");
   return {
     version,
@@ -88,8 +96,43 @@ const readState = (plaintext: Uint8Array): SealedState => {
     establishedAtMillis,
     lifetimeSeconds,
     serverName,
+    earlyData,
   };
 };
+
+const u16 = (value: number) => [value >> 8, value & 255];
+
+const u32 = (value: number) => [
+  value >>> 24,
+  (value >>> 16) & 255,
+  (value >>> 8) & 255,
+  value & 255,
+];
+
+const u64 = (value: number) => [...u32(Math.floor(value / 2 ** 32)), ...u32(value % 2 ** 32)];
+
+/** Bytes after a length prefix of `width` bytes. */
+const prefixed = (width: number, bytes: readonly number[]) => [
+  ...u32(bytes.length).slice(4 - width),
+  ...bytes,
+];
+
+/** Writes a sealed state, which shares no code with `session-ticket.ts`. */
+const writeState = (state: SealedState) =>
+  Uint8Array.from([
+    state.version,
+    ...u16(state.suite),
+    ...prefixed(1, [...state.psk]),
+    ...u32(state.ageAdd),
+    ...u64(state.issuedAtMillis),
+    ...u64(state.establishedAtMillis),
+    ...u32(state.lifetimeSeconds),
+    ...prefixed(1, [...state.serverName]),
+    ...Option.match(state.earlyData, {
+      onNone: () => [0],
+      onSome: ({ alpn, context }) => [1, ...prefixed(1, [...alpn]), ...prefixed(2, [...context])],
+    }),
+  ]);
 
 /** The ticket did not open, which a wrong key or a changed byte must cause. */
 class TicketNotOpened extends Data.TaggedError("TicketNotOpened")<{}> {}
@@ -118,6 +161,21 @@ const open = (key: Uint8Array, ticket: Uint8Array) =>
       return new Uint8Array(plaintext);
     },
     catch: () => new TicketNotOpened(),
+  });
+
+/** Seals a plaintext with WebCrypto, as the server's seal does: a fresh nonce, then the ciphertext. */
+const seal = (key: Uint8Array, plaintext: Uint8Array) =>
+  Effect.promise(async () => {
+    const imported = await crypto.subtle.importKey("raw", Uint8Array.from(key), "AES-GCM", false, [
+      "encrypt",
+    ]);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: Uint8Array.of(1), tagLength: 128 },
+      imported,
+      Uint8Array.from(plaintext),
+    );
+    return Bytes.concat([nonce, new Uint8Array(ciphertext)]);
   });
 
 /** A digest from WebCrypto, so the key schedule is checked against another implementation. */
@@ -193,6 +251,7 @@ const context = (
 ): TicketContext => ({
   suite,
   serverName: hostname,
+  protocol: h3,
   masterSecret: () => Effect.succeed(new Uint8Array(32).fill(0x11)),
   transcript: new Uint8Array(),
 });
@@ -225,6 +284,18 @@ const INVALID: readonly (readonly [string, SessionTicketsOptions])[] = [
   ["no tickets", { keys: [redacted(KEY)], lifetimeSeconds: 3600, count: 0 }],
   ["nine tickets", { keys: [redacted(KEY)], lifetimeSeconds: 3600, count: 9 }],
   ["a fractional count", { keys: [redacted(KEY)], lifetimeSeconds: 3600, count: 1.5 }],
+  [
+    "a context over 1024 bytes",
+    {
+      keys: [redacted(KEY)],
+      lifetimeSeconds: 3600,
+      earlyData: {
+        context: new Uint8Array(1025),
+        approve: () => Effect.succeed(true),
+        claim: () => Effect.succeed(true),
+      },
+    },
+  ],
 ];
 
 it.effect("refuses a key set or a policy it cannot serve", () =>
@@ -294,6 +365,96 @@ it.effect("records the suite and the hostname the configuration named", () =>
     expect(state.psk).toHaveLength(48);
     expect(state.establishedAtMillis).toBe(NOW);
     expect(new TextDecoder().decode(state.serverName)).toBe("a.example");
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("seals the ALPN and context only in tickets that allow early data", () =>
+  Effect.gen(function* () {
+    const contextBytes = Uint8Array.of(1, 2, 3);
+    const early = yield* tickets({
+      count: 1,
+      earlyData: {
+        context: contextBytes,
+        approve: () => Effect.succeed(true),
+        claim: () => Effect.succeed(true),
+      },
+    });
+    const issued = yield* issue(early, context());
+    expect(decodeTicket(issued[0]).extensions).toEqual(
+      Uint8Array.of(0, 42, 0, 4, 0xff, 0xff, 0xff, 0xff),
+    );
+    expect((yield* sealedState(KEY, issued[0])).earlyData).toEqual(
+      Option.some({ alpn: h3, context: contextBytes }),
+    );
+
+    const plain = yield* issue(yield* tickets({ count: 1 }), context());
+    expect(decodeTicket(plain[0]).extensions).toHaveLength(0);
+    expect((yield* sealedState(KEY, plain[0])).earlyData).toEqual(Option.none());
+  }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("reads back every state the seal can carry", () =>
+  Effect.gen(function* () {
+    const config = yield* tickets();
+    yield* checkProperty(
+      Arbitrary.all({
+        suite: pick([CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]),
+        psk: byteString(32, 48),
+        ageAdd: integer(0, 0xffffffff),
+        issuedAtMillis: integer(0, 2 ** 41),
+        establishedAtMillis: integer(0, 2 ** 41),
+        lifetimeSeconds: integer(0, 604800),
+        serverName: pick(["", "a.example", "a".repeat(253)]),
+        earlyData: pick([true, false]),
+        alpn: pick([h3, new Uint8Array(255).fill(7)]),
+        context: byteString(0, 1024),
+      }),
+      ["with early data", "without early data"],
+      (
+        {
+          suite,
+          psk,
+          ageAdd,
+          issuedAtMillis,
+          establishedAtMillis,
+          lifetimeSeconds,
+          serverName,
+          earlyData,
+          alpn,
+          context,
+        },
+        reached,
+      ) =>
+        Effect.gen(function* () {
+          reached(earlyData ? "with early data" : "without early data");
+          const name = serverName === "" ? Option.none<string>() : Option.some(serverName);
+          const ticketEarlyData = earlyData ? Option.some({ alpn, context }) : Option.none();
+          const sealed: SealedState = {
+            version: 1,
+            suite,
+            psk,
+            ageAdd,
+            issuedAtMillis,
+            establishedAtMillis,
+            lifetimeSeconds,
+            serverName: new TextEncoder().encode(serverName),
+            earlyData: ticketEarlyData,
+          };
+          const opened = yield* openTicket(config, yield* seal(KEY, writeState(sealed)));
+          expect(opened).toEqual(
+            Option.some({
+              suite,
+              psk,
+              ageAdd,
+              issuedAtMillis,
+              establishedAtMillis,
+              lifetimeSeconds,
+              serverName: name,
+              earlyData: ticketEarlyData,
+            }),
+          );
+        }),
+    );
   }).pipe(Effect.provide(tlsLayer)),
 );
 

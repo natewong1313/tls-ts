@@ -54,6 +54,12 @@ export interface ServerFlight {
   readonly serverApplicationSecret: Redacted.Redacted<Uint8Array>;
   /** Whether the client's PSK was accepted, so this flight carries no certificate (RFC 8446 §4.4.2). */
   readonly resumed: boolean;
+  /**
+   * Protects the client's 0-RTT packets, absent unless the server accepted early data.
+   *
+   * When it is absent, the caller must discard any 0-RTT packets it received (RFC 9001 §4.6.2).
+   */
+  readonly clientEarlySecret: Option.Option<Redacted.Redacted<Uint8Array>>;
 }
 
 /** What the server keeps until the client's Finished arrives. */
@@ -133,6 +139,7 @@ const encryptedExtensions = (
   protocol: Uint8Array,
   transportParameters: Uint8Array,
   serverName: Option.Option<string>,
+  earlyData: boolean,
 ) =>
   message(
     HandshakeType.EncryptedExtensions,
@@ -144,6 +151,7 @@ const encryptedExtensions = (
       }),
       extension(ExtensionType.Alpn, vector(2, vector(1, protocol))),
       extension(ExtensionType.QuicTransportParameters, transportParameters),
+      ...(earlyData ? [extension(ExtensionType.EarlyData)] : []),
     ),
   );
 
@@ -304,6 +312,7 @@ const acknowledgedName = (offer: ReadyFields, resumption: Option.Option<Resumpti
  * @param tickets - The caller's ticket configuration, which the flight keeps only when it will
  * issue tickets.
  * @param resumption - The PSK this flight resumes, which replaces the certificate it would sign with.
+ * @param clientEarlySecret - The secret of accepted 0-RTT data, which the flight acknowledges (RFC 8446 §4.2.10).
  * @param clientAuthentication - The check of a client certificate, when the caller asks for one. A
  * resumed handshake carries no CertificateRequest (RFC 8446 §4.3.2).
  */
@@ -314,6 +323,7 @@ export const buildFlight = Effect.fnUntraced(function* (
   transcript: Uint8Array,
   tickets: Option.Option<SessionTickets>,
   resumption: Option.Option<Resumption>,
+  clientEarlySecret: Option.Option<Redacted.Redacted<Uint8Array>>,
   clientAuthentication: Option.Option<ClientAuthentication>,
 ) {
   const schedule = offer.suite.schedule;
@@ -321,6 +331,7 @@ export const buildFlight = Effect.fnUntraced(function* (
     offer.protocol,
     transportParameters,
     acknowledgedName(offer, resumption),
+    Option.isSome(clientEarlySecret),
   );
   const request = Option.map(
     Option.isSome(resumption) ? Option.none<ClientAuthentication>() : clientAuthentication,
@@ -370,6 +381,7 @@ export const buildFlight = Effect.fnUntraced(function* (
     handshakeSecrets: Redacted.make(keys.handshake),
     serverApplicationSecret: Redacted.make(application.server),
     resumed: Option.isSome(resumption),
+    clientEarlySecret,
   };
   const pending = yield* Option.match(request, {
     onNone: () =>
@@ -384,6 +396,7 @@ export const buildFlight = Effect.fnUntraced(function* (
               {
                 suite: offer.suite,
                 serverName: offer.serverName,
+                protocol: offer.protocol,
                 masterSecret: keys.resumptionMasterSecret,
                 transcript: sent,
               },
