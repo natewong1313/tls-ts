@@ -2,7 +2,7 @@ import { Effect, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
-import type { SigningIdentity } from "../identity/server-identity";
+import type { ServerCredential } from "../identity/server-identity";
 import {
   ExtensionType,
   HandshakeType,
@@ -119,13 +119,13 @@ const serverHello = (group: NamedGroup, publicKey: Uint8Array) =>
 
 /** Signs and authenticates everything sent so far, and returns the whole Handshake flight. */
 const authenticate = Effect.fnUntraced(function* (
-  identity: SigningIdentity,
+  credential: ServerCredential,
   serverSecret: Uint8Array,
   hellos: Uint8Array,
   extensions: Uint8Array,
 ) {
-  const unsigned = join(extensions, identity.certificate);
-  const proof = yield* identity.certificateVerify(yield* hash(hellos, unsigned));
+  const unsigned = join(extensions, credential.certificate);
+  const proof = yield* credential.certificateVerify(yield* hash(hellos, unsigned));
   const signed = join(unsigned, proof);
   const verifyData = yield* serverFinished(serverSecret, yield* hash(hellos, signed));
   return join(signed, message(HandshakeType.Finished, verifyData));
@@ -138,7 +138,7 @@ const authenticate = Effect.fnUntraced(function* (
  * messages that replace it after a HelloRetryRequest (RFC 8446 §4.4.1).
  */
 export const buildFlight = Effect.fnUntraced(function* (
-  identity: SigningIdentity,
+  credential: ServerCredential,
   transportParameters: Uint8Array,
   offer: ReadyFields,
   transcript: Uint8Array,
@@ -149,7 +149,7 @@ export const buildFlight = Effect.fnUntraced(function* (
 
   const hellos = join(transcript, initial);
   const keys = yield* handshakeKeys(shared, yield* hash(hellos));
-  const handshake = yield* authenticate(identity, keys.handshake.server, hellos, extensions);
+  const handshake = yield* authenticate(credential, keys.handshake.server, hellos, extensions);
   const transcriptHash = yield* hash(hellos, handshake);
   const application = yield* keys.application(transcriptHash);
 

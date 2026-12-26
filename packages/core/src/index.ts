@@ -14,6 +14,8 @@ export {
 } from "./errors";
 export {
   makeServerIdentity,
+  type ServerCredentialOptions,
+  type ServerCredentialsOptions,
   type ServerIdentity,
   type ServerIdentityOptions,
 } from "./identity/server-identity";

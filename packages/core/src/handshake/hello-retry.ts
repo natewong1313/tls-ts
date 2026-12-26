@@ -164,5 +164,5 @@ export const parseSecondHello = (
     const { shares, protocol, transportParameters } = yield* readOffer(second, preferences);
     const share = yield* retriedShare(opening.group, shares);
     yield* checkUnchanged(opening.hello, second);
-    return { share, protocol, transportParameters };
+    return { share, protocol, transportParameters, credential: opening.credential };
   });

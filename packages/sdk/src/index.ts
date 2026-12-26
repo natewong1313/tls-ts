@@ -1,5 +1,5 @@
 // traits-ignore-file flat-tag-over-variant-guards: Native events and errors carry no `_tag`. Callers tell events apart by their fields and errors by `instanceof`.
-import { Effect, ManagedRuntime, Option, Redacted } from "effect";
+import { Array as Arr, Effect, ManagedRuntime, Option, Redacted } from "effect";
 import { Digest, Signature } from "effect/crypto";
 import {
   ConnectionEvent as EffectConnectionEvent,
@@ -98,8 +98,8 @@ export interface CompleteEvent {
  */
 export type ConnectionEvent = InitialEvent | ServerFlightEvent | CompleteEvent;
 
-/** What a caller chooses about a server, for all its connections. */
-export interface ServerIdentityOptions {
+/** One certificate chain and the key that signs with it. */
+export interface ServerCredentialOptions {
   /**
    * DER certificates, leaf first.
    *
@@ -112,8 +112,24 @@ export interface ServerIdentityOptions {
    * It may be non-extractable.
    */
   readonly privateKey: CryptoKey;
+}
+
+/** What a caller chooses about a server with one certificate chain. */
+export interface ServerIdentityOptions extends ServerCredentialOptions {
   /** ALPN names in order of preference, each 1 to 255 bytes. */
   readonly protocols: readonly Uint8Array[];
+}
+
+/** What a caller chooses about a server that tries several certificate chains. */
+export interface ServerCredentialsOptions {
+  /** ALPN names in order of preference, each 1 to 255 bytes. */
+  readonly protocols: readonly Uint8Array[];
+  /**
+   * At least one certificate chain and its key, in the order the server tries them.
+   *
+   * A handshake uses the first one whose signature scheme the client offers.
+   */
+  readonly credentials: readonly [ServerCredentialOptions, ...ServerCredentialOptions[]];
 }
 
 const identityBrand: unique symbol = Symbol("tls-ts.ServerIdentity");
@@ -219,31 +235,67 @@ const nativeIdentityError = ({ message }: EffectInvalidServerIdentity) =>
 const copyChain = (
   chain: readonly [Uint8Array, ...Uint8Array[]],
 ): [Uint8Array, ...Uint8Array[]] => {
+  if (chain.length === 0) throw invalid("the chain must contain nonempty certificates.");
   const [leaf, ...rest] = chain;
   return [Uint8Array.from(leaf), ...rest.map((certificate) => Uint8Array.from(certificate))];
+};
+
+/** The credential pairs a caller configured, in server order. */
+const credentialOptions = (
+  options: ServerIdentityOptions | ServerCredentialsOptions,
+): readonly ServerCredentialOptions[] =>
+  "credentials" in options ? options.credentials : [options];
+
+/** A copied chain and its key, with the algorithm that key signs with. */
+interface PreparedCredential {
+  readonly certificateChain: readonly [Uint8Array, ...Uint8Array[]];
+  readonly cryptoKey: CryptoKey;
+  readonly algorithm: ServerKeyAlgorithm;
+}
+
+/** Copies a credential and reads its key algorithm before the first await. */
+const prepareCredential = ({
+  certificateChain,
+  privateKey,
+}: ServerCredentialOptions): PreparedCredential => {
+  const algorithm = serverKeyAlgorithm(privateKey);
+  if (Option.isNone(algorithm)) {
+    throw invalid("the key must be ECDSA P-256, RSA-PSS with SHA-256, or Ed25519.");
+  }
+  return {
+    certificateChain: copyChain(certificateChain),
+    cryptoKey: privateKey,
+    algorithm: algorithm.value,
+  };
 };
 
 /**
  * Checks and encodes a server's configuration. Call it once, before serving.
  *
- * The key may be non-extractable, but it must be a private key with the `sign` usage. A failure is
- * an `InvalidServerIdentity`.
+ * A caller gives either one credential pair or a nonempty list in server order. Every pair is
+ * checked; a handshake uses the first whose signature scheme the client offers. The key may be
+ * non-extractable, but it must be a private key with the `sign` usage. A failure is an
+ * `InvalidServerIdentity`.
  */
-export const makeServerIdentity = async ({
-  certificateChain,
-  privateKey: cryptoKey,
-  protocols,
-}: ServerIdentityOptions): Promise<ServerIdentity> => {
-  const chain = copyChain(certificateChain);
-  const names = protocols.map((protocol) => Uint8Array.from(protocol));
-  const algorithm = serverKeyAlgorithm(cryptoKey);
-  if (Option.isNone(algorithm)) {
-    throw invalid("the key must be ECDSA P-256, RSA-PSS with SHA-256, or Ed25519.");
+export const makeServerIdentity = async (
+  options: ServerIdentityOptions | ServerCredentialsOptions,
+): Promise<ServerIdentity> => {
+  const configured = credentialOptions(options);
+  const credentials = configured.map(prepareCredential);
+  const names = options.protocols.map((protocol) => Uint8Array.from(protocol));
+  if (!Arr.isArrayNonEmpty(credentials)) {
+    throw invalid("it needs at least one credential.");
   }
   const identity = await runtime.runPromise(
     Effect.gen(function* () {
-      const privateKey = yield* Signature.privateKeyFromCryptoKey(algorithm.value, cryptoKey);
-      return yield* makeEffectIdentity({ certificateChain: chain, privateKey, protocols: names });
+      const coreCredentials = yield* Effect.forEach(
+        credentials,
+        ({ certificateChain, cryptoKey, algorithm }) =>
+          Signature.privateKeyFromCryptoKey(algorithm, cryptoKey).pipe(
+            Effect.map((privateKey) => ({ certificateChain, privateKey })),
+          ),
+      );
+      return yield* makeEffectIdentity({ credentials: coreCredentials, protocols: names });
     }).pipe(
       Effect.catchTags({
         CryptoError: () =>

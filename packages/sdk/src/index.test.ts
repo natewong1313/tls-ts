@@ -66,6 +66,20 @@ for (const entry of cases) {
   });
 }
 
+it("copies later credentials before key import and validates the whole list", async () => {
+  const first = await options(cases[0]);
+  const second = await options(cases[1]);
+  const config = { protocols: [h3], credentials: [first, second] } satisfies Parameters<
+    typeof makeServerIdentity
+  >[0];
+  const identity = makeServerIdentity(config);
+  second.certificateChain[0].fill(0);
+  const connection = createServerConnection(await identity, Uint8Array.of(9));
+  await connection.read(encode(standard().set(13, [0, 2, 4, 3])));
+  expect(connection.output()).toHaveLength(1);
+  await expect(makeServerIdentity(config)).rejects.toBeInstanceOf(InvalidServerIdentity);
+});
+
 it("reports configuration and certificate failures as native errors", async () => {
   const input = await options(cases[0]);
   for (const protocols of [[], [new Uint8Array()], [new Uint8Array(256)]]) {

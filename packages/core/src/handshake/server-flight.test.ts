@@ -6,7 +6,7 @@ import { ConnectionEvent, makeServerIdentity, tlsLayer } from "../index";
 import { handshakeKeys, hash, serverFinished } from "./schedule";
 import { openConnection } from "../testing/connection";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
-import { encode, fields, frame, h2, h3, list } from "../testing/client-hello";
+import { encode, fields, frame, h2, h3, list, word } from "../testing/client-hello";
 
 const setup = Effect.fnUntraced(function* (group: number) {
   const agreement = yield* KeyAgreement.KeyAgreement;
@@ -127,45 +127,60 @@ const decodeEcdsa = (der: Uint8Array) => {
   return raw;
 };
 
-for (const { name, credentials } of [
-  { name: "ECDSA", credentials: p256Credentials },
-  { name: "RSA-PSS", credentials: rsaCredentials },
-]) {
-  it.effect(`verifies the ${name} CertificateVerify over the exact transcript`, () =>
-    Effect.gen(function* () {
-      const { options, opening } = yield* setup(29);
-      const signatures = yield* Signature.Signature;
-      const signing = yield* credentials;
-      const identity = yield* makeServerIdentity({
-        ...options,
-        privateKey: signing.privateKey,
-        certificateChain: signing.certificateChain,
+it.effect("selects the first compatible credential in server order", () =>
+  Effect.gen(function* () {
+    const p256 = yield* p256Credentials;
+    const ed = yield* ed25519Credentials;
+    const rsa = yield* rsaCredentials;
+    const identity = yield* makeServerIdentity({
+      protocols: [h3],
+      credentials: [p256, ed, rsa],
+    });
+    const agreement = yield* KeyAgreement.KeyAgreement;
+    const pair = yield* agreement.generateKeyPair(KeyAgreement.x25519);
+    const key = yield* KeyAgreement.toBytes(pair.publicKey);
+    const cases = [
+      { schemes: [0x0807, 0x0403, 0x0804], selected: p256, scheme: 0x0403 },
+      { schemes: [0x0807, 0x0804], selected: ed, scheme: 0x0807 },
+      { schemes: [0x0804], selected: rsa, scheme: 0x0804 },
+    ];
+    for (const { schemes, selected, scheme } of cases) {
+      const clientHello = encode(
+        fields(29, key, Uint8Array.of(7), h3).set(13, list(schemes.flatMap(word))),
+      );
+      const { flight } = yield* openConnection(identity, {
+        clientHello,
+        transportParameters: Uint8Array.of(2),
       });
-      const { flight } = yield* openConnection(identity, opening);
-      const messages = flight.handshake;
       const next = (offset: number) =>
         offset +
         4 +
-        messages[offset + 1] * 65536 +
-        messages[offset + 2] * 256 +
-        messages[offset + 3];
-      const start = next(next(0));
-      const proof = messages.slice(start, next(start));
-      const ecdsa = signing.privateKey.algorithm._tag === "Ecdsa";
+        flight.handshake[offset + 1] * 65536 +
+        flight.handshake[offset + 2] * 256 +
+        flight.handshake[offset + 3];
+      const certificateStart = next(0);
+      const certificateEnd = next(certificateStart);
+      const entries = selected.certificateChain.flatMap((cert) => [0, ...list([...cert]), 0, 0]);
+      expect(flight.handshake.slice(certificateStart, certificateEnd)).toEqual(
+        frame(11, [0, 0, ...list(entries)]),
+      );
+      const proofStart = certificateEnd;
+      const proof = flight.handshake.slice(proofStart, next(proofStart));
       expect(proof[0]).toBe(15);
-      expect(proof[4] * 256 + proof[5]).toBe(ecdsa ? 0x403 : 0x804);
-      expect(proof[6] * 256 + proof[7]).toBe(proof.length - 8);
-      const signature = ecdsa ? decodeEcdsa(proof.slice(8)) : proof.slice(8);
+      expect(proof[4] * 256 + proof[5]).toBe(scheme);
+      const signature = scheme === 0x0403 ? decodeEcdsa(proof.slice(8)) : proof.slice(8);
       const signed = Uint8Array.of(
         ...new Uint8Array(64).fill(32),
         ...new TextEncoder().encode("TLS 1.3, server CertificateVerify"),
         0,
-        ...(yield* hash(opening.clientHello, flight.initial, messages.slice(0, start))),
+        ...(yield* hash(clientHello, flight.initial, flight.handshake.slice(0, proofStart))),
       );
-      expect(yield* signatures.verify(signing.publicKey, signature, signed)).toBe(true);
-    }).pipe(Effect.provide(tlsLayer)),
-  );
-}
+      expect(
+        yield* Signature.Signature.use((s) => s.verify(selected.publicKey, signature, signed)),
+      ).toBe(true);
+    }
+  }).pipe(Effect.provide(tlsLayer)),
+);
 
 it.effect("fills EncryptedExtensions to its limit, and treats a longer one as a defect", () =>
   Effect.gen(function* () {

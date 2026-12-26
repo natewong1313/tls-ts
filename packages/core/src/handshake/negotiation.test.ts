@@ -6,8 +6,12 @@ import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
 import { encode, fields, h2, h3, list, standard, word } from "../testing/client-hello";
 
-const parse = (input: Uint8Array) =>
-  parseOpening(input, { protocols: [h3], signatureScheme: 0x807 });
+const preferences = (signatureSchemes: readonly number[]) => ({
+  protocols: [h3],
+  credentials: signatureSchemes.map((signatureScheme) => ({ signatureScheme })),
+});
+
+const parse = (input: Uint8Array) => parseOpening(input, preferences([0x807]));
 const rejects = (input: Uint8Array, description: number, name?: string) =>
   expect(parse(input), name).toMatchObject({
     _tag: "Failure",
@@ -26,6 +30,7 @@ const standardResult = () =>
     },
     protocol: h3,
     transportParameters: Uint8Array.of(7),
+    credential: 0,
   });
 
 const extension = (id: number, data: number[]): [number, number[]] => [id, data];
@@ -39,6 +44,7 @@ const keyShareResult = (group: 23 | 29) =>
     share: { group: NAMED_GROUPS.find(({ id }) => id === group), key: shareKey(group) },
     protocol: h3,
     transportParameters: Uint8Array.of(7),
+    credential: 0,
   });
 
 const pskExtension = (identity: Uint8Array, age: Uint8Array, binder: Uint8Array) => [
@@ -78,7 +84,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
         input.set(0xaaaa, [...unknown]);
         const result = parseOpening(encode(input), {
           protocols: [protocol, h2],
-          signatureScheme: 0x403,
+          credentials: [{ signatureScheme: 0x403 }],
         });
         expect(result).toEqual(
           Result.succeed({
@@ -86,6 +92,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             protocol,
             transportParameters: params,
             share: { group: NAMED_GROUPS.find(({ id }) => id === group), key },
+            credential: 0,
           }),
         );
       }),
@@ -138,6 +145,14 @@ it("distinguishes missing extensions, incompatible offers and invalid parameters
     [41, [], 109],
   ];
   for (const [id, data, code] of cases) rejects(encode(standard().set(id, data)), code);
+});
+
+it("rejects a client whose schemes no credential supports", () => {
+  const input = encode(standard().set(13, list([4, 1, 5, 3, 8, 8, 8, 9])));
+  expect(parseOpening(input, preferences([0x403, 0x807, 0x804]))).toMatchObject({
+    _tag: "Failure",
+    failure: { description: 40 },
+  });
 });
 
 it("rejects QUIC middlebox compatibility mode at every session ID length", () => {
