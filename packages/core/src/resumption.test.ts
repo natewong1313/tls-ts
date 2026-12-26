@@ -15,7 +15,7 @@ import {
   type SessionTickets,
   tlsLayer,
 } from "./index";
-import { type Client, hello, makeClient, X25519 } from "./testing/client";
+import { type Client, type Group, hello, makeClient, P384, X25519 } from "./testing/client";
 import { type Extension, h3, serverName } from "./testing/client-hello";
 import { ed25519Credentials } from "./testing/credentials";
 import {
@@ -33,7 +33,7 @@ import {
   retryBefore,
 } from "./testing/psk-client";
 import { decodeTicket } from "./testing/session-ticket";
-import { CipherSuite } from "./wire/codes";
+import { CipherSuite, NamedGroup } from "./wire/codes";
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
@@ -73,11 +73,13 @@ interface Server {
 const server = Effect.fnUntraced(function* ({
   suites = [CipherSuite.Aes128GcmSha256],
   names = [],
+  groups,
   lifetimeSeconds = 3600,
   count = 1,
 }: {
   readonly suites?: readonly CipherSuite[];
   readonly names?: readonly string[];
+  readonly groups?: readonly NamedGroup[];
   readonly lifetimeSeconds?: number;
   readonly count?: number;
 } = {}) {
@@ -91,10 +93,13 @@ const server = Effect.fnUntraced(function* ({
     { ...credential, serverName: head },
     ...rest.map((name) => ({ ...credential, serverName: name })),
   ];
+  const configured = {
+    cipherSuites: suites,
+    protocols: [h3],
+    ...(groups === undefined ? {} : { namedGroups: groups }),
+  };
   const identity = yield* makeServerIdentity(
-    names.length === 0
-      ? { cipherSuites: suites, protocols: [h3], ...credential }
-      : { cipherSuites: suites, protocols: [h3], credentials },
+    names.length === 0 ? { ...configured, ...credential } : { ...configured, credentials },
   );
   const tickets = yield* makeSessionTickets({
     keys: [Redacted.make(KEY.slice())],
@@ -183,19 +188,21 @@ const fullHandshake = Effect.fnUntraced(function* (
     name = Option.none<string>(),
     tickets = true,
     pskDheKe = true,
+    group = X25519,
   }: {
     readonly suite?: CipherSuite;
     readonly now?: number;
     readonly name?: Option.Option<string>;
     readonly tickets?: boolean;
     readonly pskDheKe?: boolean;
+    readonly group?: Group;
   } = {},
 ) {
   const connection = connect(target, { tickets });
-  const side = yield* makeClient(X25519);
+  const side = yield* makeClient(group);
   const first = hello(
-    [X25519],
-    [[X25519, side.key]],
+    [group],
+    [[group, side.key]],
     undefined,
     [suite],
     [...(pskDheKe ? [PSK_DHE_KE] : []), ...extrasFor(name)],
@@ -254,7 +261,7 @@ const checkResumed = Effect.fnUntraced(function* (
   expect(flight.resumed).toBe(true);
   const serverHello = readServerHello(flight.initial);
   expect(serverHello.selectedIdentity).toEqual(Option.some(selected));
-  expect(serverHello.keyShare).toHaveLength(32);
+  expect(serverHello.keyShare).toHaveLength(side.key.length);
   const body = messages(flight.handshake);
   expect(body.map(({ type }) => type)).toEqual([8, 20]);
   expect(extensionTypes(body[0].body)).toEqual([16, 57]);
@@ -315,6 +322,33 @@ for (const suite of [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]) 
     }).pipe(Effect.provide(tlsLayer)),
   );
 }
+
+it.effect("resumes a session over secp384r1", () =>
+  Effect.gen(function* () {
+    const target = yield* server({ groups: [NamedGroup.SecP384r1] });
+    const hash = hashOf(CipherSuite.Aes128GcmSha256);
+    const first = yield* fullHandshake(target, { group: P384 });
+    const heldTicket = yield* pskOf(first.complete.sessionTickets[0], first, hash);
+
+    const connection = connect(target);
+    const side = yield* makeClient(P384);
+    const second = yield* pskHello({
+      groups: [P384],
+      shares: [[P384, side.key]],
+      identities: [{ ...heldTicket, age: 0 }],
+      hash,
+    });
+    const flight = flightOf(yield* read(connection, second.message));
+    const proof = yield* checkResumed(flight, {
+      hello: second,
+      side,
+      psk: heldTicket.psk,
+      hash,
+    });
+    const complete = completeOf(yield* read(connection, proof.finished));
+    expect(Redacted.value(complete.clientApplicationSecret)).toEqual(proof.application.client);
+  }).pipe(Effect.provide(tlsLayer)),
+);
 
 for (const suite of [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]) {
   it.effect(`resumes after a HelloRetryRequest with suite ${suite}`, () =>

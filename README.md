@@ -13,8 +13,8 @@ npm install @natewong1313/tls-ts
 
 ## Key exchange
 
-X25519 and secp256r1 are negotiated by default. `namedGroups` adds X25519MLKEM768 (RFC 10024), in the
-order the server prefers:
+X25519 and secp256r1 are negotiated by default. `namedGroups` adds secp384r1 and X25519MLKEM768
+(RFC 10024), in the order the server prefers:
 
 ```ts
 import { createServerConnection, makeServerIdentity, NamedGroup } from "@natewong1313/tls-ts";
@@ -23,9 +23,12 @@ const identity = await makeServerIdentity({
   protocols: [new TextEncoder().encode("h3")],
   certificateChain,
   privateKey,
-  namedGroups: [NamedGroup.X25519MlKem768, NamedGroup.X25519],
+  namedGroups: [NamedGroup.X25519MlKem768, NamedGroup.SecP384r1, NamedGroup.X25519],
 });
 ```
+
+secp384r1 is off by default because it costs more server work per handshake than X25519 or secp256r1,
+and it helps only a client that offers neither. It needs nothing beyond `ECDH` in WebCrypto.
 
 The hybrid group is off by default because it needs ML-KEM-768 in WebCrypto. It is tested on Node
 24.24.0 and 26.5.1, and on Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility

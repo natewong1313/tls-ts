@@ -172,8 +172,9 @@ interface ServerPreferences {
   /**
    * The named groups to negotiate, in server preference order.
    *
-   * Omit it for X25519, then secp256r1. Each entry must be a `NamedGroup` code, and
-   * X25519MLKEM768 needs a runtime with ML-KEM-768.
+   * Omit it for X25519, then secp256r1. secp384r1 stays off by default because it costs more server
+   * work per handshake, and X25519MLKEM768 needs a runtime with ML-KEM-768. Each entry must be a
+   * `NamedGroup` code.
    */
   readonly namedGroups?: readonly NamedGroup[];
 }

@@ -18,7 +18,7 @@ import {
   type SessionTickets,
   tlsLayer,
 } from "./index";
-import { hello, makeClient, X25519 } from "./testing/client";
+import { type Group, hello, makeClient, P384, X25519 } from "./testing/client";
 import { type Extension, h2, h3, serverName } from "./testing/client-hello";
 import { ed25519Credentials } from "./testing/credentials";
 import {
@@ -38,7 +38,7 @@ import {
 } from "./testing/psk-client";
 import { decodeTicket } from "./testing/session-ticket";
 import { clientAgeMillis } from "./handshake/early-data";
-import { CipherSuite } from "./wire/codes";
+import { CipherSuite, NamedGroup } from "./wire/codes";
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
@@ -83,6 +83,7 @@ interface ServerOptions {
   readonly suites?: readonly CipherSuite[];
   readonly protocols?: readonly Uint8Array[];
   readonly names?: readonly string[];
+  readonly groups?: readonly NamedGroup[];
   readonly earlyData?: Option.Option<EarlyData>;
   readonly lifetimeSeconds?: number;
   readonly count?: number;
@@ -92,6 +93,7 @@ const server = Effect.fnUntraced(function* ({
   suites = [CipherSuite.Aes128GcmSha256],
   protocols = [h3],
   names = [],
+  groups,
   earlyData = Option.none<EarlyData>(),
   lifetimeSeconds = 3600,
   count = 1,
@@ -106,10 +108,13 @@ const server = Effect.fnUntraced(function* ({
     { ...credential, serverName: head },
     ...rest.map((name) => ({ ...credential, serverName: name })),
   ];
+  const configured = {
+    protocols,
+    cipherSuites: suites,
+    ...(groups === undefined ? {} : { namedGroups: groups }),
+  };
   const identity = yield* makeServerIdentity(
-    names.length === 0
-      ? { protocols, cipherSuites: suites, ...credential }
-      : { protocols, cipherSuites: suites, credentials },
+    names.length === 0 ? { ...configured, ...credential } : { ...configured, credentials },
   );
   const tickets = yield* makeSessionTickets({
     keys: [Redacted.make(KEY.slice())],
@@ -233,18 +238,24 @@ interface FullOptions {
   readonly suite?: CipherSuite;
   readonly now?: number;
   readonly name?: Option.Option<string>;
+  readonly group?: Group;
 }
 
 /** Runs a full handshake that issues tickets, and derives the client's side of it. */
 const fullHandshake = Effect.fnUntraced(function* (
   target: Server,
-  { suite = CipherSuite.Aes128GcmSha256, now = NOW, name = Option.none() }: FullOptions = {},
+  {
+    suite = CipherSuite.Aes128GcmSha256,
+    now = NOW,
+    name = Option.none(),
+    group = X25519,
+  }: FullOptions = {},
 ) {
   const connection = connect(target);
-  const side = yield* makeClient(X25519);
+  const side = yield* makeClient(group);
   const first = hello(
-    [X25519],
-    [[X25519, side.key]],
+    [group],
+    [[group, side.key]],
     undefined,
     [suite],
     [
@@ -302,6 +313,7 @@ interface ResumeOptions {
   readonly now?: number;
   readonly extra?: readonly Extension[];
   readonly protocols?: readonly Uint8Array[];
+  readonly group?: Group;
 }
 
 /** A resumed handshake, and the early secret the client derives on its own. */
@@ -323,14 +335,15 @@ const resume = Effect.fnUntraced(function* (
     now = NOW,
     extra = [EARLY_DATA],
     protocols,
+    group = X25519,
   }: ResumeOptions = {},
 ) {
   const hash = hashOf(suite);
   const connection = connect(target);
-  const side = yield* makeClient(X25519);
+  const side = yield* makeClient(group);
   const second = yield* pskHello({
-    groups: [X25519],
-    shares: [[X25519, side.key]],
+    groups: [group],
+    shares: [[group, side.key]],
     identities: [{ identity: held.identity, psk: held.psk, age: obfuscatedAge(age, held.ageAdd) }],
     hash,
     suites: [suite],
@@ -398,6 +411,22 @@ for (const suite of [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]) 
     }).pipe(Effect.provide(tlsLayer)),
   );
 }
+
+it.effect("accepts 0-RTT over secp384r1", () =>
+  Effect.gen(function* () {
+    const policy = recorder();
+    const target = yield* server({
+      groups: [NamedGroup.SecP384r1],
+      earlyData: Option.some(policy.earlyData),
+    });
+    const hash = hashOf(CipherSuite.Aes128GcmSha256);
+    const first = yield* fullHandshake(target, { group: P384 });
+    const held = yield* pskOf(first.complete.sessionTickets[0], first, hash);
+
+    yield* accepted(yield* resume(target, held, { group: P384 }));
+    expect(policy.claims).toHaveLength(1);
+  }).pipe(Effect.provide(tlsLayer)),
+);
 
 it.effect("reports the hostname the ticket served and the context it sealed", () =>
   Effect.gen(function* () {
