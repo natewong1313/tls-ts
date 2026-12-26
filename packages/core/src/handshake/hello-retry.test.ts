@@ -112,7 +112,7 @@ const retryOpeningFor = (first: Uint8Array, preferences: ServerPreferences): Ret
 const retryOpening = (first: Uint8Array) => retryOpeningFor(first, identity);
 
 /** The fields a retried ClientHello that shares `key` for X25519 must produce. */
-const readyFields = (key: Uint8Array) =>
+const readyFields = (key: Uint8Array, pskDheKe: boolean) =>
   Result.succeed({
     share: { group: x25519, key },
     suite: suiteFor(CipherSuite.Aes128GcmSha256),
@@ -120,6 +120,7 @@ const readyFields = (key: Uint8Array) =>
     transportParameters: Uint8Array.of(7),
     credential: 0,
     serverName: Option.none(),
+    pskDheKe,
   });
 
 /** Group lists a client may offer, from one with no group the server supports to both of them. */
@@ -156,6 +157,7 @@ it.effect("retries for a group both endpoints support, and fails when they share
               suite: suiteFor(CipherSuite.Aes128GcmSha256),
               credential: 0,
               serverName: Option.none(),
+              pskDheKe: false,
             }),
           );
         } else if (mutual.length > 0) {
@@ -239,7 +241,9 @@ it.effect("accepts a retried ClientHello that changes only what RFC 8446 §4.1.2
           shares: [[X25519, key]],
           extra: [padding(paddingSecond), ...pskExtras(change, age, true)],
         });
-        expect(parseSecondHello(retryOpening(first), second, identity)).toEqual(readyFields(key));
+        expect(parseSecondHello(retryOpening(first), second, identity)).toEqual(
+          readyFields(key, change !== "none"),
+        );
       }),
   ),
 );
@@ -255,6 +259,7 @@ it("keeps the credential chosen from the first ClientHello", () => {
       suite: suiteFor(CipherSuite.Aes128GcmSha256),
       credential: 1,
       serverName: Option.none(),
+      pskDheKe: false,
     }),
   );
 });
@@ -265,10 +270,10 @@ it("allows a retried ClientHello to add or remove padding (RFC 8446 §4.1.2)", (
   const shared = hello({ shares: sharesOf(X25519) });
   const retried = hello({ shares: sharesOf(X25519), extra: [padding([0])] });
   expect(parseSecondHello(retryOpening(padded), shared, identity)).toEqual(
-    readyFields(shareKey(X25519)),
+    readyFields(shareKey(X25519), false),
   );
   expect(parseSecondHello(retryOpening(plain), retried, identity)).toEqual(
-    readyFields(shareKey(X25519)),
+    readyFields(shareKey(X25519), false),
   );
 });
 

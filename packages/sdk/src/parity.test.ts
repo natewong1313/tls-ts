@@ -9,17 +9,18 @@ import {
   hello,
   makeClient,
   messageHash,
-  offer,
   P256,
   X25519,
 } from "../../core/src/testing/client";
 import { h2, h3 } from "../../core/src/testing/client-hello";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
+import { decodeTicket } from "../../core/src/testing/session-ticket";
 import {
   type ConnectionEvent as EffectEvent,
   createServerConnection as createEffectConnection,
   InvalidServerIdentity as EffectInvalidServerIdentity,
   makeServerIdentity as makeEffectIdentity,
+  makeSessionTickets as makeEffectTickets,
   QuicProtocolViolation as EffectQuicProtocolViolation,
   TlsAlert as EffectTlsAlert,
   tlsLayer,
@@ -29,6 +30,7 @@ import {
   createServerConnection as createNativeConnection,
   InvalidServerIdentity,
   makeServerIdentity as makeNativeIdentity,
+  makeSessionTickets as makeNativeTickets,
   QuicProtocolViolation,
   Secret,
   TlsAlert,
@@ -36,6 +38,11 @@ import {
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
+/** The AES-256-GCM key both SDKs configure, and the lifetime they ask for. */
+const TICKET_KEY = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
+const TICKET_LIFETIME = 3600;
+/** `psk_dhe_ke`, which a client that will resume with (EC)DHE sends (RFC 8446 §4.2.9). */
+const PSK_DHE_KE: readonly [number, number[]] = [45, [1, 1]];
 /** The ALPN names both SDKs configure, and the client offers. */
 const protocols = (): Uint8Array[] => [h3, h2];
 
@@ -58,7 +65,11 @@ interface Session {
 
 interface Sdk {
   readonly redaction: string;
-  readonly connect: (transportParameters: Uint8Array) => Promise<Session>;
+  /** Starts one handshake, issuing tickets from `ticketKey` when the case gives one. */
+  readonly connect: (
+    transportParameters: Uint8Array,
+    ticketKey: Option.Option<Uint8Array>,
+  ) => Promise<Session>;
 }
 
 /** A fresh Ed25519 leaf, the same key as a CryptoKey, and one client key share. */
@@ -83,15 +94,26 @@ const fixture = (): Promise<Fixture> =>
     }).pipe(Effect.provide(tlsLayer)),
   );
 
+const nativeTickets = (key: Uint8Array) =>
+  makeNativeTickets({ keys: [key], lifetimeSeconds: TICKET_LIFETIME });
+
 const nativeSdk = (fixture: Fixture): Sdk => ({
   redaction: "[redacted]",
-  connect: async (transportParameters) => {
+  connect: async (transportParameters, ticketKey) => {
     const identity = await makeNativeIdentity({
       certificateChain: fixture.credentials.certificateChain,
       privateKey: fixture.cryptoKey,
       protocols: protocols(),
     });
-    const connection = createNativeConnection(identity, transportParameters);
+    const tickets = await Option.match(ticketKey, {
+      onNone: () => Promise.resolve(undefined),
+      onSome: nativeTickets,
+    });
+    const connection = createNativeConnection(
+      identity,
+      transportParameters,
+      tickets === undefined ? {} : { tickets },
+    );
     return {
       read: (message) => connection.read(message),
       output: async () => connection.output(),
@@ -101,7 +123,7 @@ const nativeSdk = (fixture: Fixture): Sdk => ({
 
 const effectSdk = (fixture: Fixture): Sdk => ({
   redaction: "<redacted>",
-  connect: async (transportParameters) => {
+  connect: async (transportParameters, ticketKey) => {
     const identity = await Effect.runPromise(
       makeEffectIdentity({
         certificateChain: fixture.credentials.certificateChain,
@@ -109,7 +131,21 @@ const effectSdk = (fixture: Fixture): Sdk => ({
         protocols: protocols(),
       }).pipe(Effect.provide(tlsLayer)),
     );
-    const connection = createEffectConnection(identity, transportParameters);
+    const tickets = await Option.match(ticketKey, {
+      onNone: () => Promise.resolve(undefined),
+      onSome: (key) =>
+        Effect.runPromise(
+          makeEffectTickets({
+            keys: [Redacted.make(key)],
+            lifetimeSeconds: TICKET_LIFETIME,
+          }).pipe(Effect.provide(tlsLayer)),
+        ),
+    });
+    const connection = createEffectConnection(
+      identity,
+      transportParameters,
+      tickets === undefined ? {} : { tickets },
+    );
     return {
       read: (message) => Effect.runPromise(connection.read(message).pipe(Effect.provide(tlsLayer))),
       output: () => Effect.runPromise(connection.output),
@@ -218,10 +254,26 @@ const reveal = <T>(sdk: Sdk, secret: Secret<T> | Redacted.Redacted<T>): T => {
  * The client builds its Finished from its private key and the transcript, never from the server's
  * event. Reading both ClientHellos before draining also fixes the order of the two events.
  */
-const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
-  const session = await sdk.connect(SERVER_PARAMETERS.slice());
-  const first = flow.retry ? hello(flow.groups, []) : offer(fixture.client, flow.groups);
-  const second = flow.retry ? offer(fixture.client, flow.groups) : first;
+const run = async (
+  sdk: Sdk,
+  fixture: Fixture,
+  flow: Flow,
+  ticketKey: Option.Option<Uint8Array> = Option.none(),
+) => {
+  const extras = Option.isSome(ticketKey) ? [PSK_DHE_KE] : [];
+  const session = await sdk.connect(SERVER_PARAMETERS.slice(), ticketKey);
+  const first = flow.retry
+    ? hello(flow.groups, [], undefined, undefined, extras)
+    : hello(
+        flow.groups,
+        [[fixture.client.group, fixture.client.key]],
+        undefined,
+        undefined,
+        extras,
+      );
+  const second = flow.retry
+    ? hello(flow.groups, [[fixture.client.group, fixture.client.key]], undefined, undefined, extras)
+    : first;
   await session.read(first);
   if (flow.retry) await session.read(second);
   const events = await session.output();
@@ -243,6 +295,7 @@ const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
   await session.read(proof.finished);
   const complete = onlyComplete(await session.output());
   expect(reveal(sdk, complete.clientApplicationSecret)).toEqual(proof.application.client);
+  const tickets = complete.sessionTickets.map(decodeTicket);
   expect(await session.output()).toEqual([]);
   const replay = await failure(() => session.read(proof.finished));
   expect(replay).toEqual({
@@ -258,6 +311,11 @@ const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
     peer: flight.peerTransportParameters,
     initialLength: flight.initial.length,
     handshakeLength: flight.handshake.length,
+    tickets: tickets.map(({ lifetime, nonce, ticket }) => ({
+      lifetime,
+      nonce: [...nonce],
+      length: ticket.length,
+    })),
   };
 };
 
@@ -267,13 +325,27 @@ for (const flow of FLOWS) {
     const native = await run(nativeSdk(setup), setup, flow);
     expect(native).toEqual(await run(effectSdk(setup), setup, flow));
   });
+
+  it(`issues the same tickets with ${flow.name} in both SDKs`, async () => {
+    const setup = await fixture();
+    const native = await run(nativeSdk(setup), setup, flow, Option.some(TICKET_KEY.slice()));
+    expect(native.tickets).toHaveLength(2);
+    expect(native.tickets.map(({ lifetime }) => lifetime)).toEqual([
+      TICKET_LIFETIME,
+      TICKET_LIFETIME,
+    ]);
+    expect(native.tickets.map(({ nonce }) => nonce)).toEqual([[0], [1]]);
+    expect(native).toEqual(
+      await run(effectSdk(setup), setup, flow, Option.some(TICKET_KEY.slice())),
+    );
+  });
 }
 
 it("reports the same TlsAlert, and stays failed, in both SDKs", async () => {
   const setup = await fixture();
   const unexpected = Uint8Array.of(24, 0, 0, 0);
   const drive = async (sdk: Sdk) => {
-    const session = await sdk.connect(SERVER_PARAMETERS.slice());
+    const session = await sdk.connect(SERVER_PARAMETERS.slice(), Option.none());
     const first = await raised(() => session.read(unexpected));
     const again = await raised(() => session.read(hello([X25519], [[X25519, setup.client.key]])));
     return { first, again, pending: (await session.output()).length };
@@ -299,7 +371,7 @@ it("reports the same IllegalParameter for a retried ClientHello with no share", 
   const setup = await fixture();
   const second = hello([P256, X25519], []);
   const drive = async (sdk: Sdk) => {
-    const session = await sdk.connect(SERVER_PARAMETERS.slice());
+    const session = await sdk.connect(SERVER_PARAMETERS.slice(), Option.none());
     await session.read(hello([P256, X25519], []));
     expect((await session.output()).map(kindOf)).toEqual(["Initial"]);
     const first = await raised(() => session.read(second));
@@ -325,7 +397,7 @@ it("reports the same QUIC protocol violation in both SDKs", async () => {
   const setup = await fixture();
   const message = hello([X25519], [[X25519, setup.client.key]], Uint8Array.of(1));
   const drive = async (sdk: Sdk) => {
-    const session = await sdk.connect(SERVER_PARAMETERS.slice());
+    const session = await sdk.connect(SERVER_PARAMETERS.slice(), Option.none());
     const error = await raised(() => session.read(message));
     return { error, pending: (await session.output()).length };
   };

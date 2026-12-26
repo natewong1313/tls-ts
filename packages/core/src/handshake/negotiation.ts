@@ -49,6 +49,8 @@ export interface ReadyFields {
   readonly credential: number;
   /** The hostname the credential serves, when the configuration is named. */
   readonly serverName: Option.Option<string>;
+  /** Whether the client will resume with (EC)DHE, which a ticket needs (RFC 8446 §4.2.9). */
+  readonly pskDheKe: boolean;
 }
 
 /** What the server has from a ClientHello it needs a retry to answer. */
@@ -84,6 +86,8 @@ interface HelloOffer {
   readonly signatureSchemes: readonly number[];
   /** The hostname it named, and the credentials that may serve it. */
   readonly host: HostChoice;
+  /** Whether it offered `psk_dhe_ke` (RFC 8446 §4.2.9). */
+  readonly pskDheKe: boolean;
 }
 
 /** The server_name a ClientHello offered, and the credentials it allows. */
@@ -139,6 +143,9 @@ const ALPN: ListExtension = {
   min: 2,
 };
 
+/** `psk_dhe_ke`, the only mode this server resumes with (RFC 8446 §4.2.9). */
+const PSK_DHE_KE = 1;
+
 const readList = (extensions: Extensions, { type, missing, width, min }: ListExtension) =>
   Result.gen(function* () {
     const content = new TlsReader(yield* required(extensions, type, missing));
@@ -179,6 +186,22 @@ const selectProtocol = (protocols: readonly Uint8Array[], cursor: TlsReader) =>
     return (
       selected ?? (yield* refuse(Alert.NoApplicationProtocol, "No shared application protocol."))
     );
+  });
+
+/**
+ * Whether the client offered `psk_dhe_ke` (RFC 8446 §4.2.9).
+ *
+ * The extension is optional: a ClientHello that omits it offers no PSK. Its content is
+ * `PskKeyExchangeMode ke_modes<1..255>`, so an empty list breaks the struct.
+ */
+const readPskDheKe = (extensions: Extensions): Result.Result<boolean, TlsAlert> =>
+  Result.gen(function* () {
+    const field = extensions.get(ExtensionType.PskKeyExchangeModes);
+    if (field === undefined) return false;
+    const content = new TlsReader(field);
+    const modes = yield* content.readField(1, 1);
+    yield* content.end();
+    return modes.bytes.includes(PSK_DHE_KE);
   });
 
 /** Checks the fields that TLS 1.3 over QUIC gives one legal value (RFC 8446 §4.1.2, RFC 9001 §8.4). */
@@ -283,6 +306,7 @@ export const readOffer = (
       Alert.MissingExtension,
     );
     const host = yield* credentialCandidates(extensions, preferences);
+    const pskDheKe = yield* readPskDheKe(extensions);
     return {
       groups,
       shares,
@@ -291,6 +315,7 @@ export const readOffer = (
       transportParameters: parameters.bytes,
       signatureSchemes,
       host,
+      pskDheKe,
     };
   });
 
@@ -306,7 +331,7 @@ export const shareFor = (
 /** Chooses between the shares a ClientHello carries and asking for another. */
 const choose = (
   hello: ClientHello,
-  { groups, shares, suite, protocol, transportParameters, host }: HelloOffer,
+  { groups, shares, suite, protocol, transportParameters, host, pskDheKe }: HelloOffer,
   credential: number,
 ): Result.Result<Opening, HandshakeError> => {
   for (const group of NAMED_GROUPS) {
@@ -320,6 +345,7 @@ const choose = (
           transportParameters,
           credential,
           serverName: host.serverName,
+          pskDheKe,
         }),
       );
     }

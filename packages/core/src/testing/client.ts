@@ -2,7 +2,15 @@ import { Effect } from "effect";
 import { KeyAgreement } from "effect/crypto";
 import type { CipherSuite } from "../wire/codes";
 import { suiteFor } from "../handshake/schedule";
-import { type ClientHelloFields, clientHello, frame, h2, h3, type KeyShare } from "./client-hello";
+import {
+  type ClientHelloFields,
+  clientHello,
+  type Extension,
+  frame,
+  h2,
+  h3,
+  type KeyShare,
+} from "./client-hello";
 
 /** The X25519 named group (RFC 8446 §4.2.7). */
 export const X25519 = 29;
@@ -56,7 +64,8 @@ export const hello = (
   shares: readonly KeyShare[],
   session: Uint8Array = new Uint8Array(0),
   suites: readonly number[] = CLIENT_HELLO.suites,
-) => clientHello({ ...CLIENT_HELLO, groups, shares, session, suites });
+  extra: readonly Extension[] = [],
+) => clientHello({ ...CLIENT_HELLO, groups, shares, session, suites, extra });
 
 /** One client key share: its group, the key pair behind it, and its encoded public key. */
 export interface Client {
@@ -102,13 +111,15 @@ export const clientProof = Effect.fnUntraced(function* (
     pair.publicKey.algorithm,
     flight.initial.slice(SERVER_SHARE_OFFSET),
   );
+  const shared = yield* agreement.deriveSharedSecret(pair.privateKey, peer);
   const keys = yield* schedule.handshakeKeys(
-    yield* agreement.deriveSharedSecret(pair.privateKey, peer),
+    shared,
     yield* schedule.hash(...before, flight.initial),
   );
   const throughHandshake = yield* schedule.hash(...before, flight.initial, flight.handshake);
   return {
     keys,
+    shared,
     application: yield* keys.application(throughHandshake),
     finished: frame(20, [
       ...(yield* schedule.serverFinished(keys.handshake.client, throughHandshake)),

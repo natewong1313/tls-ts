@@ -12,7 +12,9 @@ import {
   CipherSuite,
   createServerConnection,
   InvalidServerIdentity,
+  InvalidSessionTickets,
   makeServerIdentity,
+  makeSessionTickets,
   QuicProtocolViolation,
   Secret,
   TlsAlert,
@@ -186,5 +188,14 @@ it("defaults to AES-128 and rejects an empty suite list", async () => {
   const chacha = createServerConnection(await makeServerIdentity(input), Uint8Array.of(9));
   await expect(chacha.read(encode(standard(), new Uint8Array(), [0x1303]))).rejects.toMatchObject({
     description: 40,
+  });
+});
+
+it("reports an invalid ticket configuration as a native error", async () => {
+  const invalid = makeSessionTickets({ keys: [new Uint8Array(16)], lifetimeSeconds: 3600 });
+  await expect(invalid).rejects.toBeInstanceOf(InvalidSessionTickets);
+  await expect(invalid).rejects.toMatchObject({
+    name: "InvalidSessionTickets",
+    message: "Cannot issue session tickets: every key must be 32 bytes.",
   });
 });

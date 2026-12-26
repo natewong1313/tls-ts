@@ -34,6 +34,15 @@ it.effect(
         corrupt[bit >> 3] ^= 1 << (bit % 8);
         expect(yield* verify(corrupt)).toBe(false);
       }
+      const resumptionMasterSecret = yield* keys.resumptionMasterSecret(
+        hex("209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d"),
+      );
+      expect(resumptionMasterSecret).toEqual(
+        hex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c"),
+      );
+      expect(yield* sha256Schedule.resumptionPsk(resumptionMasterSecret, hex("0000"))).toEqual(
+        hex("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3"),
+      );
     }).pipe(Effect.provide(tlsLayer)),
 );
 

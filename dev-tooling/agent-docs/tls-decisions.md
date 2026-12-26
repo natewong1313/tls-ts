@@ -12,6 +12,45 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## How many tickets a handshake sends (2026-12-26)
+
+**Decision:** Two by default, and a caller may ask for 1 to 8. `makeSessionTickets` refuses anything else
+with `InvalidSessionTickets`.
+**Why:** Two matches rustls's `Tls13Tickets::default()` (`rustls/src/server/config.rs:370`), which notes
+that TLS 1.3 tickets are single-use, so two allow two resumptions. Eight is the largest count rustls's
+own tests configure (`rustls-test/tests/api/resume.rs:1290`), and it keeps a typo from flooding the
+flight. Supervisor, delegated by the user.
+**Rejected:** sending one ticket, which forces a fresh handshake per parallel connection; and an
+unbounded count, which lets a wrong number fill the 1-RTT flight with tickets.
+
+## What a ticket's ticket_nonce holds (2026-12-26)
+
+**Decision:** One byte holding the ticket's position in the flight, so the tickets of one connection
+carry 0, 1, 2 and so on.
+**Why:** RFC 8446 §4.6.1 asks for a per-ticket value "unique across all tickets issued on this
+connection", and a position cannot collide. Supervisor, delegated by the user.
+**Rejected:** 32 random bytes, which rustls uses (`rustls/src/server/tls13.rs:1547`). Random values are
+unique only with overwhelming probability, cost 31 more bytes per ticket, and add a draw the server does
+not need.
+
+## How a caller configures tickets on a connection (2026-12-26)
+
+**Decision:** `createServerConnection(identity, transportParameters, options?)`, where
+`options.tickets` holds the checked `SessionTickets` value. Without it, nothing is issued.
+**Why:** it follows the existing optional setting, `cipherSuites` on the identity options, and leaves
+room for later connection settings without a second entrypoint. Supervisor, delegated by the user.
+**Rejected:** a third positional argument, which does not say what it is; and a builder method on the
+connection, which would let a caller change policy mid-handshake.
+
+## How ticket keys rotate (2026-12-26)
+
+**Decision:** `makeSessionTickets` takes an ordered list of 32-byte AES-256-GCM keys. The first seals
+every ticket and all of them open one, so rotation builds a new value with the new key first.
+**Why:** a server must keep opening tickets sealed before a rotation, and the order says which key seals
+without a separate "current" setting. Supervisor, delegated by the user.
+**Rejected:** one key per value, which would make rotation a cutover that strands every ticket in
+flight; and a key identifier in the ticket, which the caller can already express by ordering the list.
+
 ## How many ways there are to run a handshake (2026-12-25)
 
 **Decision:** One. `createServerConnection` is the only handshake API, and `accept` is removed.

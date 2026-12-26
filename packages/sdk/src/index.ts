@@ -7,8 +7,11 @@ import {
   createServerConnection as createEffectConnection,
   type ServerIdentity as EffectServerIdentity,
   type InvalidServerIdentity as EffectInvalidServerIdentity,
+  type InvalidSessionTickets as EffectInvalidSessionTickets,
   makeServerIdentity as makeEffectIdentity,
+  makeSessionTickets as makeEffectTickets,
   type ServerKeyAlgorithm,
+  type SessionTickets as EffectSessionTickets,
   tlsLayer,
 } from "@natewong1313/tls-ts-effect-sdk";
 
@@ -96,6 +99,13 @@ export interface ServerFlightEvent {
 export interface CompleteEvent {
   /** Protects 1-RTT packets the client sends. */
   readonly clientApplicationSecret: Secret<Uint8Array>;
+  /**
+   * Complete NewSessionTicket messages, to send in 1-RTT CRYPTO frames.
+   *
+   * Empty when the server issues none. Retransmit these bytes as they are; the connection never
+   * issues a ticket twice.
+   */
+  readonly sessionTickets: readonly Uint8Array[];
 }
 
 /**
@@ -213,6 +223,18 @@ export class InvalidServerIdentity extends Error {
   constructor(message: string) {
     super(message);
     this.name = "InvalidServerIdentity";
+  }
+}
+
+/**
+ * The server cannot issue resumption tickets with the keys or policy it was given.
+ *
+ * Invalid ticket configuration is a startup failure.
+ */
+export class InvalidSessionTickets extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidSessionTickets";
   }
 }
 
@@ -361,6 +383,84 @@ const coreIdentity = (identity: ServerIdentity) => {
   return core;
 };
 
+/**
+ * What a caller chooses about the tickets a server issues.
+ *
+ * The server keeps no ticket state: each ticket carries its own state, sealed with the caller's
+ * keys. A key set is safe to share only between servers with the same identity and the same policy.
+ *
+ * Every seal uses a fresh random 96-bit nonce, so retire a key after 2^32 tickets. A stolen ticket
+ * and the key that seals it reveal the PSK inside; the (EC)DHE exchange that `psk_dhe_ke` names
+ * still protects the resumed connection.
+ */
+export interface SessionTicketsOptions {
+  /**
+   * AES-256-GCM keys, newest first.
+   *
+   * The first key seals every ticket, and every key opens one, so rotating means building a new
+   * value with the new key first.
+   */
+  readonly keys: readonly Uint8Array[];
+  /** How long a ticket stays valid: 1 to 604800 seconds (RFC 8446 §4.6.1). */
+  readonly lifetimeSeconds: number;
+  /**
+   * How many tickets one handshake sends, from 1 to 8.
+   *
+   * Omit it for 2.
+   */
+  readonly count?: number;
+}
+
+const ticketsBrand: unique symbol = Symbol("tls-ts.SessionTickets");
+
+/**
+ * Checked ticket keys and policy, shared by every connection.
+ *
+ * Build it with `makeSessionTickets`.
+ */
+export interface SessionTickets {
+  /** Keeps the tickets opaque, so only `makeSessionTickets` builds one. */
+  readonly [ticketsBrand]: true;
+}
+
+const ticketConfigs = new WeakMap<SessionTickets, EffectSessionTickets>();
+
+const nativeTicketsError = ({ message }: EffectInvalidSessionTickets) =>
+  new InvalidSessionTickets(message);
+
+/**
+ * Checks and copies a ticket configuration. Call it once per key set, before serving.
+ *
+ * A key that is not 32 bytes, a lifetime outside 1 to 604800 seconds, or a count outside 1 to 8 is
+ * an `InvalidSessionTickets`.
+ */
+export const makeSessionTickets = async (
+  options: SessionTicketsOptions,
+): Promise<SessionTickets> => {
+  const keys = options.keys.map((key) => Redacted.make(Uint8Array.from(key)));
+  const config = await runtime.runPromise(
+    makeEffectTickets({
+      keys,
+      lifetimeSeconds: options.lifetimeSeconds,
+      ...(options.count === undefined ? {} : { count: options.count }),
+    }).pipe(
+      Effect.catchTags({
+        InvalidSessionTickets: (error) => Effect.fail(nativeTicketsError(error)),
+      }),
+    ),
+  );
+  const native: SessionTickets = { [ticketsBrand]: true };
+  ticketConfigs.set(native, config);
+  return Object.freeze(native);
+};
+
+/** The core ticket configuration behind a native one. */
+const coreTickets = (tickets: SessionTickets) => {
+  const core = ticketConfigs.get(tickets);
+  if (core === undefined) throw new TypeError("Build the tickets with makeSessionTickets.");
+  return core;
+};
+
 /** Maps one core event, turning each redacted secret into a `Secret`. */
 const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
   EffectConnectionEvent.$match(event, {
@@ -386,8 +486,9 @@ const nativeEvent = (event: EffectConnectionEvent): ConnectionEvent =>
       handshakeSecrets: new Secret<TrafficSecrets>(Redacted.value(handshakeSecrets)),
       serverApplicationSecret: new Secret<Uint8Array>(Redacted.value(serverApplicationSecret)),
     }),
-    Complete: ({ clientApplicationSecret }): CompleteEvent => ({
+    Complete: ({ clientApplicationSecret, sessionTickets }): CompleteEvent => ({
       clientApplicationSecret: new Secret<Uint8Array>(Redacted.value(clientApplicationSecret)),
+      sessionTickets,
     }),
   });
 
@@ -411,6 +512,16 @@ export interface ServerConnection {
   output(): readonly ConnectionEvent[];
 }
 
+/** What a caller chooses about one connection. */
+export interface ServerConnectionOptions {
+  /**
+   * Issues resumption tickets after the client Finished.
+   *
+   * Omit it to issue none.
+   */
+  readonly tickets?: SessionTickets;
+}
+
 /**
  * Starts one server handshake.
  *
@@ -420,8 +531,15 @@ export interface ServerConnection {
 export const createServerConnection = (
   identity: ServerIdentity,
   transportParameters: Uint8Array,
+  options?: ServerConnectionOptions,
 ): ServerConnection => {
-  const connection = createEffectConnection(coreIdentity(identity), transportParameters);
+  const chosen = options?.tickets;
+  const tickets = chosen === undefined ? undefined : coreTickets(chosen);
+  const connection = createEffectConnection(
+    coreIdentity(identity),
+    transportParameters,
+    tickets === undefined ? {} : { tickets },
+  );
   return {
     read: (completeMessage) =>
       runtime.runPromise(

@@ -4,11 +4,13 @@ export {
   createServerConnection,
   type InitialEvent,
   type ServerConnection,
+  type ServerConnectionOptions,
   type ServerFlightEvent,
 } from "./connection";
 export {
   type HandshakeError,
   InvalidServerIdentity,
+  InvalidSessionTickets,
   QuicProtocolViolation,
   TlsAlert,
 } from "./errors";
@@ -22,5 +24,10 @@ export {
   type ServerNamedCredentialsOptions,
 } from "./identity/server-identity";
 export type { ServerKeyAlgorithm } from "./identity/signature-scheme";
+export {
+  makeSessionTickets,
+  type SessionTickets,
+  type SessionTicketsOptions,
+} from "./handshake/session-ticket";
 export { type TlsCrypto, tlsLayer } from "./tls-layer";
 export { CipherSuite } from "./wire/codes";

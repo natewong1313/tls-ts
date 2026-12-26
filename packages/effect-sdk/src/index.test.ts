@@ -4,7 +4,14 @@ import { KeyAgreement } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import { encode, fields, h3 } from "../../core/src/testing/client-hello";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
-import { CipherSuite, createServerConnection, makeServerIdentity, tlsLayer } from "./index";
+import {
+  CipherSuite,
+  createServerConnection,
+  InvalidSessionTickets,
+  makeServerIdentity,
+  makeSessionTickets,
+  tlsLayer,
+} from "./index";
 
 const X25519 = 29;
 
@@ -51,4 +58,18 @@ it.effect("negotiates ChaCha20-Poly1305 and reports its SHA-256 secrets", () =>
     }
     expect(Redacted.value(flight.handshakeSecrets).server).toHaveLength(32);
   }).pipe(Effect.provide(tlsLayer)),
+);
+
+it.effect("reports an invalid ticket configuration as a tagged error", () =>
+  Effect.gen(function* () {
+    const failure = yield* Effect.flip(
+      makeSessionTickets({
+        keys: [Redacted.make(new Uint8Array(16))],
+        lifetimeSeconds: 3600,
+      }),
+    );
+    expect(failure).toBeInstanceOf(InvalidSessionTickets);
+    expect(failure).toMatchObject({ _tag: "InvalidSessionTickets" });
+    expect(failure.message).toBe("Cannot issue session tickets: every key must be 32 bytes.");
+  }),
 );

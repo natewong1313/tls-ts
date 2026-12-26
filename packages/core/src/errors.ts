@@ -53,6 +53,18 @@ export class InvalidServerIdentity extends Schema.TaggedError<InvalidServerIdent
   },
 ) {}
 
+/**
+ * The server cannot issue resumption tickets with the keys or policy it was given.
+ *
+ * `makeSessionTickets` reports it at startup, before any connection.
+ */
+export class InvalidSessionTickets extends Schema.TaggedError<InvalidSessionTickets>()(
+  "InvalidSessionTickets",
+  {
+    message: Schema.String,
+  },
+) {}
+
 /** Every way reading a handshake message can fail. */
 export type HandshakeError = QuicProtocolViolation | TlsAlert;
 

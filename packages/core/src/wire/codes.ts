@@ -1,7 +1,8 @@
-/** The handshake messages of a server without client certificates or tickets (RFC 8446 §4). */
+/** The handshake messages this server reads or writes (RFC 8446 §4). */
 export const HandshakeType = {
   ClientHello: 1,
   ServerHello: 2,
+  NewSessionTicket: 4,
   EncryptedExtensions: 8,
   Certificate: 11,
   CertificateVerify: 15,
