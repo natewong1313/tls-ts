@@ -2,10 +2,20 @@ name: release
 
 # Publishes to npm from a `v*` tag, and can be dry run from the Actions tab.
 #
+# The runbook is docs/release.md: how to cut a release, what npm requires, and what each publish
+# failure means.
+#
 # Trusted publishing: the publish job authenticates with the GitHub OIDC token instead of a stored npm
-# token, and the publish carries a provenance attestation. The package settings on npmjs.com must name
-# this repository and this workflow file. Those settings can only be made once the package exists, so
-# the first release is published by hand and every later one goes through here.
+# token, and npm attaches a provenance attestation to the publish because this repository is public.
+# The package settings on npmjs.com name the organization, this repository, this workflow filename and
+# the environment below. npm reports a mismatch as `ENEEDAUTH`, so the job prints the claims it will be
+# compared against before it publishes.
+#
+# `environment: npm` and the "Environment name" on npmjs.com are the same string. Changing one without
+# the other breaks every release, and the error does not say so.
+#
+# Keep `npm publish` in this file. npm validates the filename of the workflow that calls a reusable
+# workflow, so moving the publish into verify.yml would change the identity it checks.
 #
 # The verify workflow builds, packs and checks the tarball, as it does for a pull request. The publish
 # job downloads that artifact by ID and installs no dependencies, because it holds the OIDC token.
@@ -75,6 +85,31 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match package.json v$version" >&2
             exit 1
           fi
+      # npm compares `repository.url` with the GitHub repository, and a difference is another failure
+      # it reports as `ENEEDAUTH`.
+      - name: Check package.json points at this repository
+        run: |
+          node -e '
+            const declared = require("./package.json").repository.url;
+            const normalize = (url) => url.replace(/^git\+/, "").replace(/\.git$/, "").toLowerCase();
+            const expected = `https://github.com/${process.env.GITHUB_REPOSITORY}`;
+            if (normalize(declared) !== normalize(expected)) {
+              console.error(`package.json repository.url is ${declared}, but npm compares it with ${expected}`);
+              process.exit(1);
+            }
+          '
+      # npm matches the trusted publisher on the repository, the workflow filename and the environment.
+      # Printing the claims turns a mismatch into a visible difference instead of `ENEEDAUTH`.
+      - name: Show the OIDC identity npm will compare
+        run: |
+          response=$(curl -sS -f -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org")
+          node -e '
+            const { value } = JSON.parse(process.argv[1]);
+            const claims = JSON.parse(Buffer.from(value.split(".")[1], "base64url"));
+            const shown = ["repository", "repository_owner", "ref", "environment", "job_workflow_ref"];
+            for (const key of shown) console.log(`${key}: ${claims[key] ?? "(absent)"}`);
+          ' "$response"
       - name: Check the version is not already published
         id: registry
         run: |
@@ -87,4 +122,22 @@ jobs:
       # shorthand `owner/repo` and tries to clone it.
       - name: Publish
         if: steps.registry.outputs.skip != 'true' && (github.event_name == 'push' || inputs.dry_run == false)
-        run: npm publish ./tarball/*.tgz --provenance --access public
+        run: |
+          set -o pipefail
+          if npm publish ./tarball/*.tgz --provenance --access public 2>&1 | tee publish.log; then
+            exit 0
+          fi
+          if grep -q 'code ENEEDAUTH' publish.log; then
+            echo "::error title=npm did not accept the OIDC token::Compare the claims printed above with the trusted publisher on npmjs.com. See docs/release.md."
+            cat >&2 <<'MESSAGE'
+          npm found no credential, which means the trusted publisher did not match this job. Check, in order:
+
+            1. The environment. It must equal the "Environment name" on npmjs.com, or both must be empty.
+            2. The workflow filename. It must be release.yml, and this publish must stay in this file.
+            3. Allowed actions. A configuration created after 2026-09-03 must allow npm publish, not only
+               npm stage publish.
+            4. Expiry. A configuration that never completed a publish expires after two days and cannot
+               be edited. Delete it and create it again, then publish within two days.
+          MESSAGE
+          fi
+          exit 1
