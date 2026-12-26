@@ -47,6 +47,7 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | Alerts, QUIC protocol violations             | `packages/core/src/errors.ts`                    |
 | Signature schemes                            | `packages/core/src/identity/signature-scheme.ts` |
 | Named groups and key shares                  | `packages/core/src/handshake/named-group.ts`     |
+| ML-KEM-768 encapsulation, its sizes          | `packages/core/src/identity/kem.ts`              |
 | Cryptography layer                           | `packages/core/src/tls-layer.ts`                 |
 | Shared handshake API                         | `packages/core/src/index.ts`                     |
 | Effect API                                   | `packages/effect-sdk/src/index.ts`               |

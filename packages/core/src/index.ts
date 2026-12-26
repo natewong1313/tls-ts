@@ -30,4 +30,4 @@ export {
   type SessionTicketsOptions,
 } from "./handshake/session-ticket";
 export { type TlsCrypto, tlsLayer } from "./tls-layer";
-export { CipherSuite } from "./wire/codes";
+export { CipherSuite, NamedGroup } from "./wire/codes";

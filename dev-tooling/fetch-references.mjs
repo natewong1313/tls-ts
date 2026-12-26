@@ -13,7 +13,7 @@ import { promisify } from "node:util";
  *
  * `--only <name...>` fetches just those references, for CI.
  */
-const RFCS = [5280, 7301, 8017, 8032, 8446, 8448, 9001];
+const RFCS = [5280, 7301, 8017, 8032, 8446, 8448, 9001, 10024];
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(scriptDirectory, "..");

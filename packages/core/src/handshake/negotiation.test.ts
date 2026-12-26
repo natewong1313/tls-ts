@@ -4,7 +4,7 @@ import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
-import { CipherSuite } from "../wire/codes";
+import { CipherSuite, NamedGroup } from "../wire/codes";
 import { encode, fields, h2, h3, list, standard, word } from "../testing/client-hello";
 import { sha256Schedule, suiteFor } from "./schedule";
 
@@ -14,6 +14,7 @@ const preferences = (
 ) => ({
   protocols: [h3],
   cipherSuites,
+  namedGroups: [NamedGroup.X25519, NamedGroup.SecP256r1],
   credentials: signatureSchemes.map((signatureScheme) => ({ signatureScheme })),
   hosts: Option.none(),
 });
@@ -113,6 +114,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
         const result = parseOpening(encode(input), {
           protocols: [protocol, h2],
           cipherSuites: [CipherSuite.Aes128GcmSha256],
+          namedGroups: [NamedGroup.X25519, NamedGroup.SecP256r1],
           credentials: [{ signatureScheme: 0x403 }],
           hosts: Option.none(),
         });

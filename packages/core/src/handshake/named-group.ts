@@ -1,25 +1,66 @@
+import { Option } from "effect";
 import { KeyAgreement } from "effect/crypto";
+import { ENCAPSULATION_KEY_LENGTH } from "../identity/kem";
+import { NamedGroup } from "../wire/codes";
+
+/** The ML-KEM-768 half of a hybrid group, whose share comes before the classical one (RFC 10024 §4.1). */
+export interface Hybrid {
+  /** Bytes of the client's encapsulation key, at the start of its share. */
+  readonly encapsulationKeyLength: number;
+}
 
 /** A group for key exchange (RFC 8446 §4.2.7). */
-export interface NamedGroup {
-  readonly id: number;
+export interface SupportedGroup {
+  readonly id: NamedGroup;
+  /** The classical exchange, whose share ends a hybrid group's share. */
   readonly algorithm: KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
-  /** Whether a client's share has the length and format of the group (RFC 8446 §4.2.8.2). */
+  /** The ML-KEM-768 encapsulation this group combines with the classical exchange. */
+  readonly hybrid: Option.Option<Hybrid>;
+  /** Whether a client's share has the length and format of the group (RFC 8446 §4.2.8.2, RFC 10024 §4.1). */
   readonly isShare: (key: Uint8Array) => boolean;
 }
 
 const UNCOMPRESSED_POINT = 4;
 
-/** The supported groups, in the server's order of preference. */
-export const NAMED_GROUPS: readonly NamedGroup[] = [
+/** Bytes of an X25519 share, the length of an X25519 public key (RFC 7748 §6.1). */
+const X25519_SHARE_LENGTH = 32;
+
+const ML_KEM_768: Hybrid = { encapsulationKeyLength: ENCAPSULATION_KEY_LENGTH };
+
+/** Bytes of a client's share for X25519MLKEM768 (RFC 10024 §4.1). */
+const X25519_MLKEM768_SHARE_LENGTH = ENCAPSULATION_KEY_LENGTH + X25519_SHARE_LENGTH;
+
+/** The groups this server can run. */
+export const NAMED_GROUPS: readonly SupportedGroup[] = [
   {
-    id: 29,
+    id: NamedGroup.X25519,
     algorithm: KeyAgreement.x25519,
-    isShare: (key) => key.length === 32,
+    hybrid: Option.none(),
+    isShare: (key) => key.length === X25519_SHARE_LENGTH,
   },
   {
-    id: 23,
+    id: NamedGroup.SecP256r1,
     algorithm: KeyAgreement.ecdhP256,
+    hybrid: Option.none(),
     isShare: (key) => key.length === 65 && key[0] === UNCOMPRESSED_POINT,
   },
+  {
+    id: NamedGroup.X25519MlKem768,
+    algorithm: KeyAgreement.x25519,
+    hybrid: Option.some(ML_KEM_768),
+    isShare: (key) => key.length === X25519_MLKEM768_SHARE_LENGTH,
+  },
 ];
+
+const BY_CODE = new Map<NamedGroup, SupportedGroup>(NAMED_GROUPS.map((group) => [group.id, group]));
+
+/** The group with this code; `makeServerIdentity` refused every code this table lacks. */
+const groupOf = (code: NamedGroup): SupportedGroup => {
+  const group = BY_CODE.get(code);
+  if (group === undefined) throw new RangeError(`No group ${code}.`);
+  return group;
+};
+
+/** The groups a configuration names, in its order. */
+export const groupsFor = (codes: readonly NamedGroup[]): readonly SupportedGroup[] =>
+  codes.map(groupOf);

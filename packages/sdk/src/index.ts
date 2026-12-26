@@ -10,6 +10,7 @@ import {
   type InvalidSessionTickets as EffectInvalidSessionTickets,
   makeServerIdentity as makeEffectIdentity,
   makeSessionTickets as makeEffectTickets,
+  NamedGroup as CoreNamedGroup,
   type ServerKeyAlgorithm,
   type SessionTickets as EffectSessionTickets,
   tlsLayer,
@@ -17,6 +18,9 @@ import {
 
 export const CipherSuite = { ...CoreCipherSuite } as const;
 export type CipherSuite = (typeof CipherSuite)[keyof typeof CipherSuite];
+
+export const NamedGroup = { ...CoreNamedGroup } as const;
+export type NamedGroup = (typeof NamedGroup)[keyof typeof NamedGroup];
 
 const inspectSymbol: unique symbol = Symbol.for("nodejs.util.inspect.custom");
 
@@ -149,6 +153,13 @@ interface ServerPreferences {
    * Omit it for TLS_AES_128_GCM_SHA256 alone. Each entry must be a `CipherSuite` code.
    */
   readonly cipherSuites?: readonly CipherSuite[];
+  /**
+   * The named groups to negotiate, in server preference order.
+   *
+   * Omit it for X25519, then secp256r1. Each entry must be a `NamedGroup` code, and
+   * X25519MLKEM768 needs a runtime with ML-KEM-768.
+   */
+  readonly namedGroups?: readonly NamedGroup[];
 }
 
 /** What a caller chooses about a server with one certificate chain. */
@@ -334,7 +345,7 @@ const prepareCredential = (
  * ASCII DNS hostnames. Every pair is checked; a handshake uses the first whose signature scheme the
  * client offers. A named list requires server_name and selects only among the credentials bound to
  * the hostname it carries. The key may be non-extractable, but it must be a private key with the
- * `sign` usage. A failure, including a cipher suite this server cannot run, is an
+ * `sign` usage. A failure, including a cipher suite or named group this server cannot run, is an
  * `InvalidServerIdentity`.
  */
 export const makeServerIdentity = async (
@@ -344,6 +355,7 @@ export const makeServerIdentity = async (
   const credentials = configured.map(prepareCredential);
   const names = options.protocols.map((protocol) => Uint8Array.from(protocol));
   const suites = options.cipherSuites === undefined ? undefined : [...options.cipherSuites];
+  const groups = options.namedGroups === undefined ? undefined : [...options.namedGroups];
   if (!Arr.isArrayNonEmpty(credentials)) {
     throw invalid("it needs at least one credential.");
   }
@@ -364,6 +376,7 @@ export const makeServerIdentity = async (
         credentials: coreCredentials,
         protocols: names,
         ...(suites === undefined ? {} : { cipherSuites: suites }),
+        ...(groups === undefined ? {} : { namedGroups: groups }),
       });
     }).pipe(
       Effect.catchTags({

@@ -44,5 +44,17 @@ export type CipherSuite = (typeof CipherSuite)[keyof typeof CipherSuite];
 /** The cipher suites this server can run (RFC 8446 Appendix B.4). */
 export const SUPPORTED_CIPHER_SUITES = Object.values(CipherSuite);
 
+/** The named groups a caller can configure (RFC 8446 §4.2.7, RFC 10024 §7.1). */
+export const NamedGroup = {
+  X25519: 29,
+  SecP256r1: 23,
+  X25519MlKem768: 4588,
+} as const;
+
+export type NamedGroup = (typeof NamedGroup)[keyof typeof NamedGroup];
+
+/** The named groups this server can run (RFC 8446 §4.2.7, RFC 10024 §7.1). */
+export const SUPPORTED_NAMED_GROUPS = Object.values(NamedGroup);
+
 /** Bytes in a length prefix. */
 export type Width = 1 | 2 | 3;

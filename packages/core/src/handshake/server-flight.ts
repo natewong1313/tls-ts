@@ -2,6 +2,7 @@ import { Effect, Option, Redacted, Result } from "effect";
 import { type CryptoError, KeyAgreement, type Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 import { Alert, alert } from "../errors";
+import { Kem } from "../identity/kem";
 import {
   credentialAt,
   type ServerCredential,
@@ -16,7 +17,7 @@ import {
   TLS_1_3,
 } from "../wire/codes";
 import { extension, join, message, snapshot, u16, vector } from "../wire/writer";
-import type { NamedGroup } from "./named-group";
+import type { Hybrid, SupportedGroup } from "./named-group";
 import type { ClientShare, ReadyFields } from "./negotiation";
 import type { KeySchedule, TrafficSecrets } from "./schedule";
 import {
@@ -85,17 +86,53 @@ const encryptedExtensions = (
     ),
   );
 
-const agreeOnSecret = Effect.fnUntraced(function* ({ group, key }: ClientShare) {
+/** The classical exchange: the server's share, and the secret it agrees on. */
+const classicalSecret = Effect.fnUntraced(function* (
+  { algorithm }: SupportedGroup,
+  key: Uint8Array,
+) {
   const agreement = yield* KeyAgreement.KeyAgreement;
-  const pair = yield* agreement.generateKeyPair(group.algorithm);
+  const pair = yield* agreement.generateKeyPair(algorithm);
   const publicKey = yield* KeyAgreement.toBytes(pair.publicKey);
-  const shared = yield* KeyAgreement.publicKey(group.algorithm, key).pipe(
+  const shared = yield* KeyAgreement.publicKey(algorithm, key).pipe(
     Effect.flatMap((peer) => agreement.deriveSharedSecret(pair.privateKey, peer)),
     Effect.catchReason("CryptoError", "InvalidKey", () =>
       Effect.fail(alert(Alert.IllegalParameter, "Invalid peer key share.")),
     ),
   );
   return { publicKey, shared };
+});
+
+/**
+ * The hybrid exchange: the ML-KEM encapsulation, then the classical agreement.
+ *
+ * The share and the secret both start with the ML-KEM half (RFC 10024 §§4.2, 4.3).
+ */
+const hybridSecret = Effect.fnUntraced(function* (
+  group: SupportedGroup,
+  { encapsulationKeyLength }: Hybrid,
+  key: Uint8Array,
+) {
+  const encapsulation = yield* Kem.use((kem) =>
+    kem.encapsulate(key.subarray(0, encapsulationKeyLength)),
+  ).pipe(
+    Effect.catchReason("CryptoError", "InvalidKey", () =>
+      Effect.fail(alert(Alert.IllegalParameter, "Invalid ML-KEM-768 encapsulation key.")),
+    ),
+  );
+  const classical = yield* classicalSecret(group, key.subarray(encapsulationKeyLength));
+  return {
+    publicKey: join(encapsulation.ciphertext, classical.publicKey),
+    shared: join(encapsulation.sharedKey, classical.shared),
+  };
+});
+
+/** The group's key exchange: the server's share, and the secret both sides derive. */
+const agreeOnSecret = Effect.fnUntraced(function* ({ group, key }: ClientShare) {
+  return yield* Option.match(group.hybrid, {
+    onNone: () => classicalSecret(group, key),
+    onSome: (hybrid) => hybridSecret(group, hybrid, key),
+  });
 });
 
 /** SHA-256 of "HelloRetryRequest", which marks a ServerHello as a retry (RFC 8446 §4.1.3). */
@@ -137,11 +174,11 @@ const encodeServerHello = (
  * compatibility mode that fills legacy_session_id, and QUIC validates the client's address in its
  * Retry, so this echoes an empty session ID and sends no cookie.
  */
-export const helloRetryRequest = (group: NamedGroup, suite: CipherSuite) =>
+export const helloRetryRequest = (group: SupportedGroup, suite: CipherSuite) =>
   encodeServerHello(HELLO_RETRY_REQUEST_RANDOM, suite, [u16(group.id)], Option.none());
 
 const serverHello = (
-  group: NamedGroup,
+  group: SupportedGroup,
   suite: CipherSuite,
   publicKey: Uint8Array,
   selectedIdentity: Option.Option<number>,

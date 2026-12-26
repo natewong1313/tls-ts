@@ -9,8 +9,8 @@ nothing.
 
 They are in `rfcs/`, as text: `rfc8446.txt` (TLS 1.3), `rfc8448.txt` (the test vectors this repo
 checks against), `rfc9001.txt` (QUIC's use of TLS: transport parameters, alerts, key updates),
-`rfc7301.txt` (ALPN), `rfc5280.txt` (X.509 certificates and key usage), `rfc8017.txt` (RSA-PSS) and
-`rfc8032.txt` (Ed25519).
+`rfc7301.txt` (ALPN), `rfc5280.txt` (X.509 certificates and key usage), `rfc8017.txt` (RSA-PSS),
+`rfc8032.txt` (Ed25519) and `rfc10024.txt` (the hybrid groups, of which X25519MLKEM768 is one).
 
 Jump to a section by its heading: `grep -n "^4.2.8\." rfcs/rfc8446.txt` finds where §4.2.8 starts.
 

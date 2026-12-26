@@ -3,7 +3,7 @@ import { type HandshakeError, illegal, type TlsAlert } from "../errors";
 import { ExtensionType } from "../wire/codes";
 import type { Field } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello } from "./client-hello";
-import type { NamedGroup } from "./named-group";
+import type { SupportedGroup } from "./named-group";
 import {
   type ReadyFields,
   readOffer,
@@ -125,7 +125,7 @@ const checkUnchanged = (first: ClientHello, second: ClientHello) =>
   });
 
 /** Checks the one share a retried ClientHello may offer (RFC 8446 §§4.1.2, 4.2.8). */
-const retriedShare = (group: NamedGroup, shares: ReadonlyMap<number, Uint8Array>) =>
+const retriedShare = (group: SupportedGroup, shares: ReadonlyMap<number, Uint8Array>) =>
   Result.gen(function* () {
     if (shares.size !== 1) {
       return yield* illegal("A retried ClientHello must offer exactly one key share.");
