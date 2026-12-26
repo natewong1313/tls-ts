@@ -56,7 +56,8 @@ export default defineConfig({
       "tls/testing-is-test-only": "error",
     },
     options: { typeAware: true, typeCheck: true },
-    ignorePatterns: [...ignoredPaths],
+    // The consumer imports the built package, so `check.mjs` type checks it after a clean install.
+    ignorePatterns: [...ignoredPaths, "dev-tooling/package-check/consumer/**"],
   },
   /**
    * The published package is `dist/`, built by `vp pack` (tsdown) into `npm run build`.
