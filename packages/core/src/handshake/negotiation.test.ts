@@ -42,7 +42,7 @@ const rejects = (input: Uint8Array, description: number, name?: string) =>
 /** GREASE extension types, which a server must ignore (RFC 8446 §4.1.2). */
 const UNRECOGNIZED_EXTENSIONS = [0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0xaaaa, 0xfafa] as const;
 
-const standardResult = (pskDheKe = false) =>
+const standardResult = (pskDheKe = false, earlyData = false) =>
   Result.succeed({
     _tag: "Ready",
     share: {
@@ -56,6 +56,7 @@ const standardResult = (pskDheKe = false) =>
     serverName: Option.none(),
     pskDheKe,
     psk: Option.none(),
+    earlyData,
   });
 
 const extension = (id: number, data: number[]): [number, number[]] => [id, data];
@@ -74,6 +75,7 @@ const keyShareResult = (group: 23 | 29) =>
     serverName: Option.none(),
     pskDheKe: false,
     psk: Option.none(),
+    earlyData: false,
   });
 
 const pskExtension = (identity: Uint8Array, age: Uint8Array, binder: Uint8Array) => [
@@ -129,6 +131,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             serverName: Option.none(),
             pskDheKe: false,
             psk: Option.none(),
+            earlyData: false,
           }),
         );
       }),
@@ -356,6 +359,17 @@ it.effect(
     ),
 );
 
+it.effect("reads an empty early_data and rejects any other body (RFC 8446 §§4.2.10, 6.2)", () =>
+  checkProperty(byteString(0, 8), ["empty", "nonempty"], (body, reached) =>
+    Effect.sync(() => {
+      reached(body.length === 0 ? "empty" : "nonempty");
+      const entries: [number, number[]][] = [...standard(), [42, [...body]]];
+      if (body.length === 0) expect(parse(encode(entries))).toEqual(standardResult(false, true));
+      else rejects(encode(entries), 50);
+    }),
+  ),
+);
+
 it("accepts required extensions in reverse order (RFC 8446 §4.2)", () => {
   expect(parse(encode([...standard()].reverse()))).toEqual(standardResult());
 });
@@ -392,6 +406,7 @@ it.effect("parses an unused PSK offer with a realistic encoding (RFC 8446 §4.2.
           success: {
             _tag: "Ready",
             pskDheKe: mode === 1,
+            earlyData: false,
             psk: {
               _tag: "Some",
               value: { psks: { identities: [{ identity }], binders: [binder] } },

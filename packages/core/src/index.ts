@@ -31,6 +31,9 @@ export {
 } from "./identity/server-identity";
 export type { ServerKeyAlgorithm } from "./identity/signature-scheme";
 export {
+  type EarlyData,
+  type EarlyDataClaim,
+  type EarlyDataOffer,
   makeSessionTickets,
   type SessionTickets,
   type SessionTicketsOptions,

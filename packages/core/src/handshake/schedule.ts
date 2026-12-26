@@ -102,6 +102,11 @@ const makeSchedule = (mac: Mac.Algorithm) => {
     return (binder: Uint8Array) => Mac.Mac.use((m) => m.verify(key, binder, transcript));
   });
 
+  const clientEarlyTraffic = (psk: Uint8Array, transcript: Uint8Array) =>
+    Effect.flatMap(earlySecret(Option.some(psk)), (secret) =>
+      expand(secret, "c e traffic", transcript),
+    );
+
   return {
     digestLength: digest.outputLength,
     hash,
@@ -112,6 +117,7 @@ const makeSchedule = (mac: Mac.Algorithm) => {
     serverFinished,
     clientVerifier,
     binderVerifier,
+    clientEarlyTraffic,
   };
 };
 
@@ -121,6 +127,7 @@ const makeSchedule = (mac: Mac.Algorithm) => {
  * `retryPrefix` is the message_hash that replaces ClientHello1 after a retry (RFC 8446 §4.4.1).
  * `handshakeKeys` takes the PSK a resumed handshake uses, which seeds its early secret (§7.1), and
  * `binderVerifier` checks a client's binder with the key the "res binder" label derives (§4.2.11.2).
+ * `clientEarlyTraffic` derives the client_early_traffic_secret over the whole ClientHello (§7.1).
  */
 export type KeySchedule = ReturnType<typeof makeSchedule>;
 

@@ -41,6 +41,7 @@ the traffic secrets. It is not a TLS record layer and does not implement TCP.
 | Key schedule, transcript hash, Finished MAC  | `packages/core/src/handshake/schedule.ts`          |
 | NewSessionTicket, sealed ticket state        | `packages/core/src/handshake/session-ticket.ts`    |
 | PSK offer, identity choice, binder check     | `packages/core/src/handshake/pre-shared-key.ts`    |
+| 0-RTT acceptance, freshness, replay key      | `packages/core/src/handshake/early-data.ts`        |
 | ServerHello, HelloRetryRequest, the flight   | `packages/core/src/handshake/server-flight.ts`     |
 | Certificate chain, CertificateVerify signing | `packages/core/src/identity/server-identity.ts`    |
 | Client Certificate and CertificateVerify     | `packages/core/src/identity/client-certificate.ts` |

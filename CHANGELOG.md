@@ -7,6 +7,19 @@ publish means.
 
 ## Unreleased
 
+- The `earlyData` option of `makeSessionTickets` accepts 0-RTT in both SDKs, off by default. Its
+  `context` (0 to 1024 bytes) is sealed into every ticket the configuration issues; `approve` decides
+  one offer; `claim` records the verified binder of the selected identity and answers whether it is
+  new. Only exactly `true` accepts, and a native callback that throws or rejects declines and logs the
+  cause. A refused offer continues as a 1-RTT resumption or a full handshake.
+- `ServerFlight` gains `clientEarlySecret`, the client early traffic secret, present only when the
+  server accepted 0-RTT. Its absence means the caller must discard the 0-RTT packets it received. No
+  early exporter secret is derived.
+- Tickets from a configuration with `earlyData` carry the `early_data` extension with
+  `max_early_data_size` 0xffffffff (RFC 9001 §4.6.1) and seal the negotiated ALPN and the context. The
+  sealed ticket format changes in place, still at version 1.
+- A ClientHello `early_data` that is not empty is `decode_error`, and `EndOfEarlyData` is
+  `unexpected_message` as any other wrong message is. An `early_data` without a usable PSK is ignored.
 - The `clientAuthentication` connection option asks the client for a certificate, in both SDKs. The
   package checks the message structure, every certificate as one DER X.509 v3 value, the leaf's usage
   and key, and the client's CertificateVerify, then hands copies of the chain to the caller's `verify`.

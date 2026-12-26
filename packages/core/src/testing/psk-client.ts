@@ -111,6 +111,19 @@ export const earlySecret = (name: HashName, psk: Option.Option<Uint8Array>) =>
 export const binderKey = (name: HashName, psk: Uint8Array) =>
   Effect.flatMap(earlySecret(name, Option.some(psk)), (early) => derive(name, early, "res binder"));
 
+/** client_early_traffic_secret, over the whole ClientHello (RFC 8446 §7.1). */
+export const clientEarlyTrafficSecret = (
+  name: HashName,
+  psk: Uint8Array,
+  ...parts: readonly Uint8Array[]
+) =>
+  Effect.flatMap(earlySecret(name, Option.some(psk)), (early) =>
+    derive(name, early, "c e traffic", ...parts),
+  );
+
+/** The age a client reports for a ticket, obscured by its age add (RFC 8446 §4.2.11.1). */
+export const obfuscatedAge = (ageMillis: number, ageAdd: number) => (ageMillis + ageAdd) >>> 0;
+
 /** The binder over a transcript hash, computed as Finished is (RFC 8446 §4.2.11.2). */
 export const binder = (name: HashName, psk: Uint8Array, transcriptHash: Uint8Array) =>
   Effect.flatMap(binderKey(name, psk), (key) => finishedOverHash(name, key, transcriptHash));

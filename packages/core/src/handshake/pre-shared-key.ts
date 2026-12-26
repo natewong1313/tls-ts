@@ -158,6 +158,11 @@ const verifyBinder = Effect.fnUntraced(function* (
     psk: state.psk,
     selectedIdentity: index,
     establishedAtMillis: state.establishedAtMillis,
+    issuedAtMillis: state.issuedAtMillis,
+    ageAdd: state.ageAdd,
+    obfuscatedAge: psks.identities[index].obfuscatedAge,
+    binder: psks.binders[index],
+    earlyData: state.earlyData,
   });
 });
 
