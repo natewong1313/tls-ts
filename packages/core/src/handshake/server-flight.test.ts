@@ -1,9 +1,10 @@
 import { it } from "@effect/vitest";
 import { Cause, Effect, Layer, Logger, Redacted, Result } from "effect";
-import { CryptoError, KeyAgreement, Signature } from "effect/crypto";
+import { CryptoError, Signature } from "effect/crypto";
 import { expect } from "vite-plus/test";
 import { ConnectionEvent, makeServerIdentity, tlsLayer } from "../index";
 import { sha256Schedule } from "./schedule";
+import { clientProof, type Group, makeClient, P256, X25519 } from "../testing/client";
 import { openConnection } from "../testing/connection";
 import { ed25519Credentials, p256Credentials, rsaCredentials } from "../testing/credentials";
 import {
@@ -18,11 +19,8 @@ import {
   word,
 } from "../testing/client-hello";
 
-const setup = Effect.fnUntraced(function* (group: number) {
-  const agreement = yield* KeyAgreement.KeyAgreement;
-  const pair = yield* agreement.generateKeyPair(
-    group === 29 ? KeyAgreement.x25519 : KeyAgreement.ecdhP256,
-  );
+const setup = Effect.fnUntraced(function* (group: Group) {
+  const share = yield* makeClient(group);
   const signing = yield* ed25519Credentials;
   const options = {
     privateKey: signing.privateKey,
@@ -30,39 +28,27 @@ const setup = Effect.fnUntraced(function* (group: number) {
     protocols: [h3, h2],
   } satisfies Parameters<typeof makeServerIdentity>[0];
   const identity = yield* makeServerIdentity(options);
-  const clientHello = encode(
-    fields(group, yield* KeyAgreement.toBytes(pair.publicKey), Uint8Array.of(7), h3),
-  );
+  const clientHello = encode(fields(group, share.key, Uint8Array.of(7), h3));
   return {
     options,
     identity,
     opening: { clientHello, transportParameters: Uint8Array.of(2) },
-    pair,
+    share,
     signing,
   };
 });
 
-for (const group of [29, 23]) {
+for (const group of [X25519, P256] satisfies readonly Group[]) {
   it.effect(`completes group ${group} once under concurrent delivery`, () =>
     Effect.gen(function* () {
-      const { identity, opening, pair, signing } = yield* setup(group);
+      const { identity, opening, share, signing } = yield* setup(group);
       const { connection, flight } = yield* openConnection(identity, opening);
       expect(flight.protocol).toEqual(h3);
       expect(flight.peerTransportParameters).toEqual(Uint8Array.of(7));
       expect(flight.initial[0]).toBe(2);
       expect(flight.handshake[0]).toBe(8);
-      const publicKey = yield* KeyAgreement.publicKey(
-        pair.publicKey.algorithm,
-        flight.initial.slice(58),
-      );
-      const shared = yield* KeyAgreement.KeyAgreement.use((a) =>
-        a.deriveSharedSecret(pair.privateKey, publicKey),
-      );
-      const keys = yield* sha256Schedule.handshakeKeys(
-        shared,
-        yield* sha256Schedule.hash(opening.clientHello, flight.initial),
-      );
-      expect(keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
+      const proof = yield* clientProof(share, flight, [opening.clientHello]);
+      expect(proof.keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
       const ee = frame(8, list([0, 16, 0, 5, 0, 3, 2, ...h3, 0, 57, 0, 1, 2]));
       const entries = signing.certificateChain.flatMap((cert) => [0, ...list([...cert]), 0, 0]);
       const certificate = frame(11, [0, 0, ...list(entries)]);
@@ -80,22 +66,12 @@ for (const group of [29, 23]) {
         yield* Signature.Signature.use((s) => s.verify(signing.publicKey, cv.slice(8), signed)),
       ).toBe(true);
       const serverTag = yield* sha256Schedule.serverFinished(
-        keys.handshake.server,
+        proof.keys.handshake.server,
         yield* sha256Schedule.hash(opening.clientHello, flight.initial, prefix, cv),
       );
       expect(flight.handshake.slice(-36)).toEqual(frame(20, [...serverTag]));
-      const digest = yield* sha256Schedule.hash(
-        opening.clientHello,
-        flight.initial,
-        flight.handshake,
-      );
-      const application = yield* keys.application(digest);
-      expect(Redacted.value(flight.serverApplicationSecret)).toEqual(application.server);
-      const tag = yield* sha256Schedule.serverFinished(
-        Redacted.value(flight.handshakeSecrets).client,
-        digest,
-      );
-      const finish = connection.read(frame(20, [...tag]));
+      expect(Redacted.value(flight.serverApplicationSecret)).toEqual(proof.application.server);
+      const finish = connection.read(proof.finished);
       const attempts = yield* Effect.all([Effect.result(finish), Effect.result(finish)], {
         concurrency: 2,
       });
@@ -106,7 +82,7 @@ for (const group of [29, 23]) {
         events
           .filter(ConnectionEvent.$is("Complete"))
           .map((event) => Redacted.value(event.clientApplicationSecret)),
-      ).toEqual([application.client]);
+      ).toEqual([proof.application.client]);
       expect(attempts.filter(Result.isFailure)).toMatchObject([{ failure: { description: 10 } }]);
     }).pipe(Effect.provide(tlsLayer)),
   );
@@ -156,9 +132,7 @@ it.effect("selects the first compatible credential in server order", () =>
       protocols: [h3],
       credentials: [p256, ed, rsa],
     });
-    const agreement = yield* KeyAgreement.KeyAgreement;
-    const pair = yield* agreement.generateKeyPair(KeyAgreement.x25519);
-    const key = yield* KeyAgreement.toBytes(pair.publicKey);
+    const { key } = yield* makeClient(X25519);
     const cases = [
       { schemes: [0x0807, 0x0403, 0x0804], selected: p256, scheme: 0x0403 },
       { schemes: [0x0807, 0x0804], selected: ed, scheme: 0x0807 },

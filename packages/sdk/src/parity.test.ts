@@ -1,15 +1,19 @@
 import { Effect, Option, Redacted } from "effect";
-import { KeyAgreement, KeyFormat } from "effect/crypto";
+import { KeyFormat } from "effect/crypto";
 import { expect, it } from "vite-plus/test";
 import { sha256Schedule } from "../../core/src/handshake/schedule";
 import {
-  type ClientHelloFields,
-  clientHello,
-  frame,
-  h2,
-  h3,
-  type KeyShare,
-} from "../../core/src/testing/client-hello";
+  type Client,
+  CLIENT_PARAMETERS,
+  clientProof,
+  hello,
+  makeClient,
+  messageHash,
+  offer,
+  P256,
+  X25519,
+} from "../../core/src/testing/client";
+import { h2, h3 } from "../../core/src/testing/client-hello";
 import { ed25519Credentials } from "../../core/src/testing/credentials";
 import {
   type ConnectionEvent as EffectEvent,
@@ -30,48 +34,10 @@ import {
   TlsAlert,
 } from "./index";
 
-const X25519 = 29;
-const P256 = 23;
-/** The client's encoded transport parameters, carried in its ClientHello. */
-const CLIENT_PARAMETERS = Uint8Array.of(7);
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
 /** The ALPN names both SDKs configure, and the client offers. */
 const protocols = (): Uint8Array[] => [h3, h2];
-
-/**
- * Where the server's key share starts in a ServerHello.
- *
- * The fields before it are fixed: header, legacy_version, random, an empty session id, cipher
- * suite, compression, the extension block length, supported_versions, and the key_share header
- * (RFC 8446 §4.1.3).
- */
-const SERVER_SHARE_OFFSET = 58;
-
-/** The synthetic message that replaces ClientHello1 after a retry (RFC 8446 §4.4.1). */
-const messageHash = (digest: Uint8Array) => Uint8Array.of(254, 0, 0, digest.length, ...digest);
-
-const CLIENT_HELLO = {
-  legacyVersion: [3, 3],
-  random: new Uint8Array(32),
-  session: new Uint8Array(0),
-  suites: [0x1301],
-  compression: [0],
-  protocols: [h2, h3],
-  params: CLIENT_PARAMETERS,
-  omit: [],
-  extra: [],
-} satisfies Omit<ClientHelloFields, "groups" | "shares">;
-
-/**
- * A ClientHello that offers h2, then h3, sends `shares`, and lists `groups` in the client's
- * preference order.
- */
-const hello = (
-  groups: readonly number[],
-  shares: readonly KeyShare[],
-  session: Uint8Array = new Uint8Array(0),
-) => clientHello({ ...CLIENT_HELLO, groups, shares, session });
 
 type Event = NativeEvent | EffectEvent;
 type ServerFlightView = Extract<Event, { handshake: unknown }>;
@@ -99,24 +65,21 @@ interface Sdk {
 interface Fixture {
   readonly cryptoKey: CryptoKey;
   readonly credentials: Effect.Success<typeof ed25519Credentials>;
-  readonly clientKey: Uint8Array;
-  readonly clientPair: KeyAgreement.KeyPair<KeyAgreement.X25519>;
+  readonly client: Client;
 }
 
 const fixture = (): Promise<Fixture> =>
   Effect.runPromise(
     Effect.gen(function* () {
       const credentials = yield* ed25519Credentials;
-      const agreement = yield* KeyAgreement.KeyAgreement;
-      const clientPair = yield* agreement.generateKeyPair(KeyAgreement.x25519);
-      const clientKey = yield* KeyAgreement.toBytes(clientPair.publicKey);
+      const client = yield* makeClient(X25519);
       const pkcs8 = yield* KeyFormat.encode(KeyFormat.pkcs8, credentials.privateKey);
       const cryptoKey = yield* Effect.promise(() =>
         crypto.subtle.importKey("pkcs8", Uint8Array.from(pkcs8), { name: "Ed25519" }, true, [
           "sign",
         ]),
       );
-      return { cryptoKey, credentials, clientKey, clientPair };
+      return { cryptoKey, credentials, client };
     }).pipe(Effect.provide(tlsLayer)),
   );
 
@@ -153,37 +116,6 @@ const effectSdk = (fixture: Fixture): Sdk => ({
     };
   },
 });
-
-/** The client's view of the keys a server flight implies, and the Finished it answers with. */
-const clientProof = (
-  pair: KeyAgreement.KeyPair<KeyAgreement.X25519>,
-  before: readonly Uint8Array[],
-  flight: ServerFlightView,
-) =>
-  Effect.gen(function* () {
-    const agreement = yield* KeyAgreement.KeyAgreement;
-    const peer = yield* KeyAgreement.publicKey(
-      KeyAgreement.x25519,
-      flight.initial.slice(SERVER_SHARE_OFFSET),
-    );
-    const shared = yield* agreement.deriveSharedSecret(pair.privateKey, peer);
-    const keys = yield* sha256Schedule.handshakeKeys(
-      shared,
-      yield* sha256Schedule.hash(...before, flight.initial),
-    );
-    const throughHandshake = yield* sha256Schedule.hash(
-      ...before,
-      flight.initial,
-      flight.handshake,
-    );
-    return {
-      keys,
-      application: yield* keys.application(throughHandshake),
-      finished: frame(20, [
-        ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
-      ]),
-    };
-  }).pipe(Effect.provide(tlsLayer));
 
 interface Flow {
   readonly name: string;
@@ -288,8 +220,8 @@ const reveal = <T>(sdk: Sdk, secret: Secret<T> | Redacted.Redacted<T>): T => {
  */
 const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
   const session = await sdk.connect(SERVER_PARAMETERS.slice());
-  const first = hello(flow.groups, flow.retry ? [] : [[X25519, fixture.clientKey]]);
-  const second = flow.retry ? hello(flow.groups, [[X25519, fixture.clientKey]]) : first;
+  const first = flow.retry ? hello(flow.groups, []) : offer(fixture.client, flow.groups);
+  const second = flow.retry ? offer(fixture.client, flow.groups) : first;
   await session.read(first);
   if (flow.retry) await session.read(second);
   const events = await session.output();
@@ -303,7 +235,9 @@ const run = async (sdk: Sdk, fixture: Fixture, flow: Flow) => {
     expect(retry.value.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
   }
   const before = await Effect.runPromise(transcriptBefore(retry, first, second));
-  const proof = await Effect.runPromise(clientProof(fixture.clientPair, before, flight));
+  const proof = await Effect.runPromise(
+    clientProof(fixture.client, flight, before).pipe(Effect.provide(tlsLayer)),
+  );
   expect(reveal(sdk, flight.handshakeSecrets)).toEqual(proof.keys.handshake);
   expect(reveal(sdk, flight.serverApplicationSecret)).toEqual(proof.application.server);
   await session.read(proof.finished);
@@ -341,7 +275,7 @@ it("reports the same TlsAlert, and stays failed, in both SDKs", async () => {
   const drive = async (sdk: Sdk) => {
     const session = await sdk.connect(SERVER_PARAMETERS.slice());
     const first = await raised(() => session.read(unexpected));
-    const again = await raised(() => session.read(hello([X25519], [[X25519, setup.clientKey]])));
+    const again = await raised(() => session.read(hello([X25519], [[X25519, setup.client.key]])));
     return { first, again, pending: (await session.output()).length };
   };
   const native = await drive(nativeSdk(setup));
@@ -389,7 +323,7 @@ it("reports the same IllegalParameter for a retried ClientHello with no share", 
 
 it("reports the same QUIC protocol violation in both SDKs", async () => {
   const setup = await fixture();
-  const message = hello([X25519], [[X25519, setup.clientKey]], Uint8Array.of(1));
+  const message = hello([X25519], [[X25519, setup.client.key]], Uint8Array.of(1));
   const drive = async (sdk: Sdk) => {
     const session = await sdk.connect(SERVER_PARAMETERS.slice());
     const error = await raised(() => session.read(message));
