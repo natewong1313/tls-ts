@@ -50,6 +50,7 @@ export const SUPPORTED_CIPHER_SUITES = Object.values(CipherSuite);
 export const NamedGroup = {
   X25519: 29,
   SecP256r1: 23,
+  SecP384r1: 24,
   X25519MlKem768: 4588,
 } as const;
 

@@ -12,6 +12,55 @@ entries, newest first, in this form:
 **Rejected:** each other option, and who does it that way.
 ```
 
+## Whether a server runs secp384r1 by default (2026-12-25)
+
+**Decision:** Only when the caller names it in `namedGroups`. Without the option a server negotiates
+X25519, then secp256r1, and never selects or requests group 24.
+**Why:** RFC 8446 §9.1 requires key exchange with secp256r1 and recommends X25519, and asks nothing of
+secp384r1. A P-384 handshake costs more server CPU than X25519 or P-256 for a client that offers
+either default, and the group only helps a client that offers nothing else. rustls does put it in its
+default groups, ahead of X25519 (`rustls-aws-lc-rs/src/kx.rs:21`), which is a difference on purpose.
+Supervisor, delegated by the user.
+**Rejected:** on by default, which is what rustls does and which spends P-384's cost on every client
+that offers it.
+
+## What a secp384r1 share must be, and what its secret is (2026-12-25)
+
+**Decision:** A share is exactly the 97-byte uncompressed point, `0x04 || X || Y`, as P-256 is
+handled today. Any other length, a compressed or hybrid form, the point at infinity, a point off the
+curve or a coordinate at or above p is `illegal_parameter`. A failure of the server's own cryptography
+is `internal_error`, never a peer error. The shared secret is the 48-byte X coordinate, with leading
+zeros kept.
+**Why:** RFC 8446 §4.2.8.2 defines `UncompressedPointRepresentation` and gives the three checks a peer
+MUST make, and §6.2 makes `illegal_parameter` the alert for a field that is incorrect though it parses.
+§7.4.2 requires the shared secret to be the x-coordinate with leading zeros untruncated. rustls checks
+only the `0x04` byte and leaves the length and the curve equation to aws-lc-rs
+(`rustls-aws-lc-rs/src/kx.rs:289`, `:312`), which reports a bad share as
+`PeerMisbehaved::InvalidKeyShare`, an `illegal_parameter` (`rustls/src/error/mod.rs:1362`). Supervisor,
+delegated by the user.
+**Rejected:** accepting a compressed or hybrid point, which TLS 1.3 removed the negotiation for
+(§4.2.8.2); and reporting a runtime without P-384 as the peer's fault.
+
+## Whether P-384 certificates follow from the P-384 group (2026-12-25)
+
+**Decision:** No. secp384r1 is a key exchange group only; `ecdsa_secp384r1_sha256` certificates stay
+unsupported, and the signature code is untouched.
+**Why:** RFC 8446 §4.2.3 negotiates signature algorithms separately from the §4.2.7 groups, so a
+server can run one without the other. P-384 signing is its own ticket. Supervisor, delegated by the
+user.
+**Rejected:** adding P-384 signing here, which would widen the change past the group.
+
+## Whether the P-384 hybrid groups are in scope (2026-12-25)
+
+**Decision:** No. SecP256r1MLKEM768 and SecP384r1MLKEM1024 stay out of scope, and the only hybrid group
+this server runs is X25519MLKEM768.
+**Why:** RFC 10024 registers SecP256r1MLKEM768 and SecP384r1MLKEM1024 with Recommended: N, so nothing
+requires a server to offer them, and they need ML-KEM-768 or ML-KEM-1024 in WebCrypto, which not every
+supported runtime provides. rustls lists them in `ALL_KX_GROUPS` but not in its defaults
+(`rustls-aws-lc-rs/src/kx.rs:19`, `:28`). Supervisor, delegated by the user.
+**Rejected:** adding them beside secp384r1, which would need the ML-KEM probe and sizes this ticket
+does not change.
+
 ## How a caller turns on 0-RTT, and who owns the replay policy (2026-12-25)
 
 **Decision:** An optional `earlyData` option of `makeSessionTickets`, `{ context, approve, claim }`, all

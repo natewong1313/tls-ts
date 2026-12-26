@@ -19,18 +19,21 @@ export const X25519 = 29;
 /** The secp256r1 named group (RFC 8446 §4.2.7). */
 export const P256 = 23;
 
+/** The secp384r1 named group (RFC 8446 §4.2.7). */
+export const P384 = 24;
+
 /** The X25519MLKEM768 named group (RFC 10024 §7.1). */
 export const X25519MLKEM768 = 4588;
 
 /** A named group the client can generate a classical key pair for. */
-export type Group = typeof X25519 | typeof P256;
+export type Group = typeof X25519 | typeof P256 | typeof P384;
 
 /** Bytes of an ML-KEM-768 ciphertext, which starts the group's server share (RFC 10024 §4.2). */
 const CIPHERTEXT_LENGTH = 1088;
 
-type GroupAlgorithm = KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
+type CurveAlgorithm = KeyAgreement.X25519 | KeyAgreement.Ecdh<"P-256">;
 
-const algorithmFor = (group: Group): GroupAlgorithm =>
+const algorithmFor = (group: typeof X25519 | typeof P256): CurveAlgorithm =>
   group === X25519 ? KeyAgreement.x25519 : KeyAgreement.ecdhP256;
 
 /** The client's encoded transport parameters, carried in its ClientHello. */
@@ -87,8 +90,8 @@ export interface Client {
 
 /** The classical half of a client share, which agrees on its own secret. */
 const classicalClient = (
-  group: Group,
-  pair: KeyAgreement.KeyPair<GroupAlgorithm>,
+  group: typeof X25519 | typeof P256,
+  pair: KeyAgreement.KeyPair<CurveAlgorithm>,
   key: Uint8Array,
 ): Client => ({
   group,
@@ -100,8 +103,45 @@ const classicalClient = (
   }),
 });
 
+/**
+ * A P-384 client share over a WebCrypto key pair the caller holds.
+ *
+ * Its secret comes from `crypto.subtle`, so a test compares the server against an ECDH
+ * implementation the package does not provide.
+ */
+const p384Client = (privateKey: CryptoKey, key: Uint8Array): Client => ({
+  group: P384,
+  key,
+  secret: (serverShare) =>
+    Effect.promise(async () => {
+      const peer = await crypto.subtle.importKey(
+        "raw",
+        Uint8Array.from(serverShare),
+        { name: "ECDH", namedCurve: "P-384" },
+        false,
+        [],
+      );
+      const secret = await crypto.subtle.deriveBits(
+        { name: "ECDH", public: peer },
+        privateKey,
+        384,
+      );
+      return new Uint8Array(secret);
+    }),
+});
+
+/** A fresh P-384 client key pair, whose public point is the share (RFC 8446 §4.2.8.2). */
+const makeP384Client = Effect.fnUntraced(function* () {
+  const keyPair = yield* Effect.promise(() =>
+    crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-384" }, false, ["deriveBits"]),
+  );
+  const key = yield* Effect.promise(() => crypto.subtle.exportKey("raw", keyPair.publicKey));
+  return p384Client(keyPair.privateKey, new Uint8Array(key));
+});
+
 /** A fresh client key share for `group`. */
 export const makeClient = Effect.fnUntraced(function* (group: Group) {
+  if (group === P384) return yield* makeP384Client();
   const agreement = yield* KeyAgreement.KeyAgreement;
   const pair = yield* agreement.generateKeyPair(algorithmFor(group));
   return classicalClient(group, pair, yield* KeyAgreement.toBytes(pair.publicKey));

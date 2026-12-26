@@ -12,6 +12,7 @@ import {
   makeHybridClient,
   messageHash,
   P256,
+  P384,
   X25519,
   X25519MLKEM768,
 } from "../../core/src/testing/client";
@@ -131,14 +132,16 @@ const fixture = (group: Group | typeof X25519MLKEM768 = X25519): Promise<Fixture
 const nativeTickets = (key: Uint8Array) =>
   makeNativeTickets({ keys: [key], lifetimeSeconds: TICKET_LIFETIME });
 
-const nativeSdk = (fixture: Fixture): Sdk => ({
+const DEFAULT_GROUPS: readonly NamedGroup[] = [NamedGroup.X25519MlKem768, NamedGroup.X25519];
+
+const nativeSdk = (fixture: Fixture, namedGroups: readonly NamedGroup[] = DEFAULT_GROUPS): Sdk => ({
   redaction: "[redacted]",
   connect: async (transportParameters, ticketKey) => {
     const identity = await makeNativeIdentity({
       certificateChain: fixture.credentials.certificateChain,
       privateKey: fixture.cryptoKey,
       protocols: protocols(),
-      namedGroups: [NamedGroup.X25519MlKem768, NamedGroup.X25519],
+      namedGroups,
     });
     const tickets = await Option.match(ticketKey, {
       onNone: () => Promise.resolve(undefined),
@@ -156,7 +159,10 @@ const nativeSdk = (fixture: Fixture): Sdk => ({
   },
 });
 
-const effectSdk = (fixture: Fixture): Sdk => ({
+const effectSdk = (
+  fixture: Fixture,
+  namedGroups: readonly EffectNamedGroup[] = DEFAULT_GROUPS,
+): Sdk => ({
   redaction: "<redacted>",
   connect: async (transportParameters, ticketKey) => {
     const identity = await Effect.runPromise(
@@ -164,7 +170,7 @@ const effectSdk = (fixture: Fixture): Sdk => ({
         certificateChain: fixture.credentials.certificateChain,
         privateKey: fixture.credentials.privateKey,
         protocols: protocols(),
-        namedGroups: [EffectNamedGroup.X25519MlKem768, EffectNamedGroup.X25519],
+        namedGroups,
       }).pipe(Effect.provide(tlsLayer)),
     );
     const tickets = await Option.match(ticketKey, {
@@ -195,6 +201,8 @@ interface Flow {
   readonly group: Group | typeof X25519MLKEM768;
   readonly groups: readonly number[];
   readonly retry: boolean;
+  /** The groups both SDKs configure, which default to X25519MLKEM768 then X25519. */
+  readonly namedGroups?: readonly NamedGroup[];
 }
 
 const FLOWS: readonly Flow[] = [
@@ -216,6 +224,20 @@ const FLOWS: readonly Flow[] = [
     group: X25519MLKEM768,
     groups: [X25519MLKEM768],
     retry: true,
+  },
+  {
+    name: "a P-384 share",
+    group: P384,
+    groups: [P384],
+    retry: false,
+    namedGroups: [NamedGroup.SecP384r1],
+  },
+  {
+    name: "a P-384 share after a HelloRetryRequest",
+    group: P384,
+    groups: [P384],
+    retry: true,
+    namedGroups: [NamedGroup.SecP384r1],
   },
 ];
 
@@ -377,13 +399,18 @@ const run = async (
 for (const flow of FLOWS) {
   it(`completes a handshake with ${flow.name} in both SDKs`, async () => {
     const setup = await fixture(flow.group);
-    const native = await run(nativeSdk(setup), setup, flow);
-    expect(native).toEqual(await run(effectSdk(setup), setup, flow));
+    const native = await run(nativeSdk(setup, flow.namedGroups), setup, flow);
+    expect(native).toEqual(await run(effectSdk(setup, flow.namedGroups), setup, flow));
   });
 
   it(`issues the same tickets with ${flow.name} in both SDKs`, async () => {
     const setup = await fixture(flow.group);
-    const native = await run(nativeSdk(setup), setup, flow, Option.some(TICKET_KEY.slice()));
+    const native = await run(
+      nativeSdk(setup, flow.namedGroups),
+      setup,
+      flow,
+      Option.some(TICKET_KEY.slice()),
+    );
     expect(native.tickets).toHaveLength(2);
     expect(native.tickets.map(({ lifetime }) => lifetime)).toEqual([
       TICKET_LIFETIME,
@@ -391,7 +418,7 @@ for (const flow of FLOWS) {
     ]);
     expect(native.tickets.map(({ nonce }) => nonce)).toEqual([[0], [1]]);
     expect(native).toEqual(
-      await run(effectSdk(setup), setup, flow, Option.some(TICKET_KEY.slice())),
+      await run(effectSdk(setup, flow.namedGroups), setup, flow, Option.some(TICKET_KEY.slice())),
     );
   });
 }

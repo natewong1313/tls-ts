@@ -22,7 +22,7 @@ import { suiteFor } from "./schedule";
 
 const X25519 = 29;
 const P256 = 23;
-/** A group the server does not support. */
+/** A group the identity below does not name. */
 const P384 = 24;
 
 const group = (id: number): SupportedGroup =>

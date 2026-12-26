@@ -7,6 +7,9 @@ publish means.
 
 ## Unreleased
 
+- `namedGroups` opts a server into secp384r1, beside the default X25519 and secp256r1. Both SDKs
+  export it as `NamedGroup.SecP384r1`. A share is the 97-byte uncompressed point, a malformed one is
+  `illegal_parameter`, and the handshake secret is the 48-byte X coordinate.
 - The `earlyData` option of `makeSessionTickets` accepts 0-RTT in both SDKs, off by default. Its
   `context` (0 to 1024 bytes) is sealed into every ticket the configuration issues; `approve` decides
   one offer; `claim` records the verified binder of the selected identity and answers whether it is
