@@ -13,7 +13,8 @@ import {
   type TlsCrypto,
   tlsLayer,
 } from "./index";
-import { sha256Schedule } from "./handshake/schedule";
+import { CipherSuite } from "./wire/codes";
+import { suiteFor } from "./handshake/schedule";
 import {
   type Client,
   CLIENT_PARAMETERS,
@@ -33,7 +34,6 @@ import { ed25519Credentials } from "./testing/credentials";
 const P384 = 24;
 /** A handshake type no state accepts. */
 const KEY_UPDATE = 24;
-const FINISHED_LENGTH = 36;
 
 /** The server's encoded transport parameters, carried in EncryptedExtensions (RFC 9001 §8.2). */
 const SERVER_PARAMETERS = Uint8Array.of(9, 8);
@@ -56,14 +56,13 @@ const code24 = (bytes: Uint8Array) => bytes[0] * 65536 + bytes[1] * 256 + bytes[
  * It shares the ServerHello layout (RFC 8446 §4.1.3) and carries only the two extensions a retry
  * needs: supported_versions and key_share (RFC 8446 §4.1.4).
  */
-const helloRetryRequest = (group: number) =>
+const helloRetryRequest = (group: number, suite: CipherSuite) =>
   frame(2, [
     3,
     3,
     ...HELLO_RETRY_REQUEST_RANDOM,
     0,
-    0x13,
-    0x01,
+    ...word(suite),
     0,
     ...list([0, 43, 0, 2, 3, 4, 0, 51, 0, 2, ...word(group)]),
   ]);
@@ -86,16 +85,16 @@ const signedContent = (transcriptHash: Uint8Array) =>
  *
  * It walks the handshake headers, so it shares no code with `wire.ts`.
  */
-const splitFlight = (handshake: Uint8Array) => {
+const splitFlight = (handshake: Uint8Array, length: number) => {
   const next = (offset: number) => offset + 4 + code24(handshake.subarray(offset + 1));
   const start = next(next(0));
   const end = next(start);
-  const finished = handshake.slice(-FINISHED_LENGTH);
+  const finished = handshake.slice(-(4 + length));
   if (
     handshake[start] !== 15 ||
-    end !== handshake.length - FINISHED_LENGTH ||
+    end !== handshake.length - (4 + length) ||
     finished[0] !== 20 ||
-    code24(finished.subarray(1)) !== 32
+    code24(finished.subarray(1)) !== length
   ) {
     throw new TypeError(
       "The flight is not EncryptedExtensions, Certificate, CertificateVerify, Finished.",
@@ -104,9 +103,10 @@ const splitFlight = (handshake: Uint8Array) => {
   return { prefix: handshake.slice(0, start), proof: handshake.slice(start, end), finished };
 };
 
-const fixture = Effect.fnUntraced(function* () {
+const fixture = Effect.fnUntraced(function* (suite: CipherSuite = CipherSuite.Aes128GcmSha256) {
   const signing = yield* ed25519Credentials;
   const identity = yield* makeServerIdentity({
+    cipherSuites: [suite],
     privateKey: signing.privateKey,
     certificateChain: signing.certificateChain,
     protocols: [h3, h2],
@@ -186,13 +186,15 @@ const FLOWS: readonly Flow[] = [
  *
  * It overwrites each buffer it passes in, so the checks also prove the connection copied them.
  */
-const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
-  const { identity, signing } = yield* fixture();
+const completeHandshake = Effect.fnUntraced(function* (flow: Flow, suite: CipherSuite) {
+  const { schedule } = suiteFor(suite);
+  const { identity, signing } = yield* fixture(suite);
   const side = yield* makeClient(flow.group);
   const serverParameters = SERVER_PARAMETERS.slice();
   const connection = createServerConnection(identity, serverParameters);
   serverParameters.fill(0);
-  const first = flow.retry ? hello(flow.groups, []) : offer(side, flow.groups);
+  const shared = () => hello(flow.groups, [[side.group, side.key]], new Uint8Array(), [suite]);
+  const first = flow.retry ? hello(flow.groups, [], new Uint8Array(), [suite]) : shared();
   const firstBytes = first.slice();
   yield* connection.read(first);
   first.fill(0);
@@ -201,14 +203,15 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   let before: readonly Uint8Array[];
   if (flow.retry) {
     const retry = initialEvent(opened);
-    expect(retry.initial).toEqual(helloRetryRequest(flow.group));
+    expect(retry.cipherSuite).toBe(suite);
+    expect(retry.initial).toEqual(helloRetryRequest(flow.group, suite));
     expect(retry.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
-    const second = offer(side, flow.groups);
+    const second = shared();
     const secondBytes = second.slice();
     yield* connection.read(second);
     second.fill(0);
     flight = flightEvent(yield* connection.output);
-    before = [messageHash(yield* sha256Schedule.hash(firstBytes)), retry.initial, secondBytes];
+    before = [messageHash(yield* schedule.hash(firstBytes)), retry.initial, secondBytes];
   } else {
     flight = flightEvent(opened);
     before = [firstBytes];
@@ -216,21 +219,23 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(flight.protocol).toEqual(h3);
   expect(flight.peerTransportParameters).toEqual(CLIENT_PARAMETERS);
   expect(flight.handshake.slice(0, encryptedExtensions.length)).toEqual(encryptedExtensions);
+  expect(flight.cipherSuite).toBe(suite);
+  expect(flight.initial.slice(39, 41)).toEqual(Uint8Array.from(word(suite)));
   const derived = yield* clientProof(side, flight, before);
   expect(derived.keys.handshake).toEqual(Redacted.value(flight.handshakeSecrets));
-  const { prefix, proof, finished } = splitFlight(flight.handshake);
+  const { prefix, proof, finished } = splitFlight(flight.handshake, schedule.digestLength);
   expect(proof.slice(0, 8)).toEqual(
     Uint8Array.of(15, 0, 0, 68, ...ED25519_SIGNATURE_SCHEME, 0, 64),
   );
-  const signed = signedContent(yield* sha256Schedule.hash(...before, flight.initial, prefix));
+  const signed = signedContent(yield* schedule.hash(...before, flight.initial, prefix));
   expect(
     yield* Signature.Signature.use((signatures) =>
       signatures.verify(signing.publicKey, proof.slice(8), signed),
     ),
   ).toBe(true);
-  const serverTag = yield* sha256Schedule.serverFinished(
+  const serverTag = yield* schedule.serverFinished(
     derived.keys.handshake.server,
-    yield* sha256Schedule.hash(...before, flight.initial, prefix, proof),
+    yield* schedule.hash(...before, flight.initial, prefix, proof),
   );
   expect(finished).toEqual(frame(20, [...serverTag]));
   expect(Redacted.value(flight.serverApplicationSecret)).toEqual(derived.application.server);
@@ -241,12 +246,13 @@ const completeHandshake = Effect.fnUntraced(function* (flow: Flow) {
   expect(yield* Effect.flip(connection.read(derived.finished))).toMatchObject({ description: 10 });
 });
 
-for (const flow of FLOWS) {
-  it.effect(`completes a handshake with ${flow.name}`, () =>
-    completeHandshake(flow).pipe(Effect.provide(tlsLayer)),
-  );
+for (const suite of Object.values(CipherSuite)) {
+  for (const flow of FLOWS) {
+    it.effect(`completes a handshake with ${flow.name} and suite ${suite}`, () =>
+      completeHandshake(flow, suite).pipe(Effect.provide(tlsLayer)),
+    );
+  }
 }
-
 it.effect("serializes two reads of the same retried ClientHello and keeps both events", () =>
   Effect.gen(function* () {
     const { identity } = yield* fixture();

@@ -1,4 +1,5 @@
 export {
+  CipherSuite,
   type CompleteEvent,
   ConnectionEvent,
   createServerConnection,

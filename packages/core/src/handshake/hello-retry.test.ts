@@ -2,6 +2,7 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Option, Result } from "effect";
 import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
+import { CipherSuite } from "../wire/codes";
 import { parseSecondHello } from "./hello-retry";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
 import { parseOpening, type RetryFields, type ServerPreferences } from "./negotiation";
@@ -16,6 +17,7 @@ import {
   serverName,
   standard,
 } from "../testing/client-hello";
+import { suiteFor } from "./schedule";
 
 const X25519 = 29;
 const P256 = 23;
@@ -29,6 +31,7 @@ const x25519 = group(X25519);
 
 const identity = {
   protocols: [h3],
+  cipherSuites: [CipherSuite.Aes128GcmSha256],
   credentials: [{ signatureScheme: 0x807 }],
   hosts: Option.none(),
 };
@@ -36,6 +39,7 @@ const identity = {
 /** Only the second credential matches the client's signature schemes. */
 const mixedIdentity = {
   protocols: [h3],
+  cipherSuites: [CipherSuite.Aes128GcmSha256],
   credentials: [{ signatureScheme: 0x805 }, { signatureScheme: 0x403 }],
   hosts: Option.none(),
 } satisfies ServerPreferences;
@@ -111,6 +115,7 @@ const retryOpening = (first: Uint8Array) => retryOpeningFor(first, identity);
 const readyFields = (key: Uint8Array) =>
   Result.succeed({
     share: { group: x25519, key },
+    suite: suiteFor(CipherSuite.Aes128GcmSha256),
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
@@ -148,6 +153,7 @@ it.effect("retries for a group both endpoints support, and fails when they share
               share: { group: group(selected), key: shareKey(selected) },
               protocol: h3,
               transportParameters: Uint8Array.of(7),
+              suite: suiteFor(CipherSuite.Aes128GcmSha256),
               credential: 0,
               serverName: Option.none(),
             }),
@@ -246,6 +252,7 @@ it("keeps the credential chosen from the first ClientHello", () => {
       share: { group: x25519, key: shareKey(X25519) },
       protocol: h3,
       transportParameters: Uint8Array.of(7),
+      suite: suiteFor(CipherSuite.Aes128GcmSha256),
       credential: 1,
       serverName: Option.none(),
     }),
@@ -430,6 +437,20 @@ it("rejects the same extensions in another order (RFC 8446 §4.1.2)", () => {
     _tag: "Failure",
     failure: alert(47),
   });
+});
+
+it("keeps the suite the first ClientHello selected (RFC 8446 §4.1.2)", () => {
+  const preferences = {
+    ...identity,
+    cipherSuites: [CipherSuite.Aes256GcmSha384],
+  } satisfies ServerPreferences;
+  const suites = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384];
+  const first = retryOpeningFor(hello({ suites }), preferences);
+  expect(first.suite).toEqual(suiteFor(CipherSuite.Aes256GcmSha384));
+  const second = hello({ shares: sharesOf(X25519), suites });
+  const ready = Result.getOrThrow(parseSecondHello(first, second, preferences));
+  expect(ready.suite).toEqual(suiteFor(CipherSuite.Aes256GcmSha384));
+  expect(ready.share).toEqual({ group: x25519, key: shareKey(X25519) });
 });
 
 it("rejects switching between configured names after a retry", () => {

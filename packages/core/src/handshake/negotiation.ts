@@ -8,21 +8,24 @@ import {
   type TlsAlert,
 } from "../errors";
 import {
+  type CipherSuite,
   ExtensionType,
   LEGACY_VERSION,
   NULL_COMPRESSION,
   TLS_1_3,
-  TLS_AES_128_GCM_SHA256,
 } from "../wire/codes";
 import { TlsReader } from "../wire/reader";
 import { type ClientHello, type Extensions, readClientHello, required } from "./client-hello";
 import { NAMED_GROUPS, type NamedGroup } from "./named-group";
+import { suiteFor, type SuiteSchedule } from "./schedule";
 import { readServerName, ServerNameOffer } from "./server-name";
 
 /** What the server brings to a negotiation. */
 export interface ServerPreferences {
   /** ALPN names in order of preference. */
   readonly protocols: readonly Uint8Array[];
+  /** Cipher suites in server preference order. */
+  readonly cipherSuites: readonly CipherSuite[];
   /** What the server can sign with, in server preference order. */
   readonly credentials: readonly { readonly signatureScheme: number }[];
   /** The credential positions that serve each hostname, when the configuration is named. */
@@ -38,6 +41,8 @@ export interface ClientShare {
 /** What the server has from a ClientHello it can answer without a retry. */
 export interface ReadyFields {
   readonly share: ClientShare;
+  /** The negotiated suite, and the schedule its hash determines. */
+  readonly suite: SuiteSchedule;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
   /** The chosen credential's position in the server's list. */
@@ -50,6 +55,8 @@ export interface ReadyFields {
 export interface RetryFields {
   /** The group to ask for: a group both endpoints support, which the client did not share. */
   readonly group: NamedGroup;
+  /** The negotiated suite, which the HelloRetryRequest and the retried ClientHello must keep. */
+  readonly suite: SuiteSchedule;
   /** The client's encoded transport parameters, from the first ClientHello. */
   readonly transportParameters: Uint8Array;
   /** The first ClientHello, whose fields the retried one must repeat (RFC 8446 §4.1.2). */
@@ -70,6 +77,7 @@ const Opening = Data.taggedEnum<Opening>();
 interface HelloOffer {
   readonly groups: readonly number[];
   readonly shares: ReadonlyMap<number, Uint8Array>;
+  readonly suite: SuiteSchedule;
   readonly protocol: Uint8Array;
   readonly transportParameters: Uint8Array;
   /** The signature schemes the client offers (RFC 8446 §4.2.3). */
@@ -192,6 +200,17 @@ const checkLegacyFields = ({
     : illegal("Expected null compression.");
 };
 
+/** The first configured cipher suite the client offered (RFC 8446 §4.1.2). */
+const selectSuite = (
+  { cipherSuites }: ServerPreferences,
+  offered: readonly number[],
+): Result.Result<SuiteSchedule, TlsAlert> => {
+  const code = cipherSuites.find((candidate) => offered.includes(candidate));
+  return code === undefined
+    ? refuse(Alert.HandshakeFailure, "No shared cipher suite.")
+    : Result.succeed(suiteFor(code));
+};
+
 /** The first credential whose signature scheme the client offers. */
 const selectCredential = (
   { credentials }: ServerPreferences,
@@ -250,9 +269,7 @@ export const readOffer = (
     if (!(yield* readCodeList(extensions, SUPPORTED_VERSIONS)).includes(TLS_1_3)) {
       return yield* refuse(Alert.ProtocolVersion, "TLS 1.3 required.");
     }
-    if (!suites.includes(TLS_AES_128_GCM_SHA256)) {
-      return yield* refuse(Alert.HandshakeFailure, "TLS_AES_128_GCM_SHA256 required.");
-    }
+    const suite = yield* selectSuite(preferences, suites);
     const signatureSchemes = yield* readCodeList(extensions, SIGNATURE_ALGORITHMS);
     const groups = yield* readCodeList(extensions, SUPPORTED_GROUPS);
     const shares = yield* readShares(groups, yield* readList(extensions, KEY_SHARE));
@@ -269,6 +286,7 @@ export const readOffer = (
     return {
       groups,
       shares,
+      suite,
       protocol,
       transportParameters: parameters.bytes,
       signatureSchemes,
@@ -288,7 +306,7 @@ export const shareFor = (
 /** Chooses between the shares a ClientHello carries and asking for another. */
 const choose = (
   hello: ClientHello,
-  { groups, shares, protocol, transportParameters, host }: HelloOffer,
+  { groups, shares, suite, protocol, transportParameters, host }: HelloOffer,
   credential: number,
 ): Result.Result<Opening, HandshakeError> => {
   for (const group of NAMED_GROUPS) {
@@ -297,6 +315,7 @@ const choose = (
       return Result.map(shareFor(group, key), (share) =>
         Opening.Ready({
           share,
+          suite,
           protocol,
           transportParameters,
           credential,
@@ -308,7 +327,7 @@ const choose = (
   const group = NAMED_GROUPS.find(({ id }) => groups.includes(id));
   return group === undefined
     ? refuse(Alert.HandshakeFailure, "No shared group.")
-    : Result.succeed(Opening.Retry({ group, transportParameters, hello, credential }));
+    : Result.succeed(Opening.Retry({ group, suite, transportParameters, hello, credential }));
 };
 
 /**

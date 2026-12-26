@@ -23,3 +23,4 @@ export {
 } from "./identity/server-identity";
 export type { ServerKeyAlgorithm } from "./identity/signature-scheme";
 export { type TlsCrypto, tlsLayer } from "./tls-layer";
+export { CipherSuite } from "./wire/codes";

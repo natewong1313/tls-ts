@@ -4,13 +4,31 @@ import { expect } from "vite-plus/test";
 import { byteString, checkProperty, integer, pick } from "../testing/arbitraries";
 import { parseOpening } from "./negotiation";
 import { NAMED_GROUPS } from "./named-group";
+import { CipherSuite } from "../wire/codes";
 import { encode, fields, h2, h3, list, standard, word } from "../testing/client-hello";
+import { suiteFor } from "./schedule";
 
-const preferences = (signatureSchemes: readonly number[]) => ({
+const preferences = (
+  signatureSchemes: readonly number[],
+  cipherSuites: readonly CipherSuite[] = [CipherSuite.Aes128GcmSha256],
+) => ({
   protocols: [h3],
+  cipherSuites,
   credentials: signatureSchemes.map((signatureScheme) => ({ signatureScheme })),
   hosts: Option.none(),
 });
+
+const AES128 = suiteFor(CipherSuite.Aes128GcmSha256);
+const AES256 = suiteFor(CipherSuite.Aes256GcmSha384);
+
+/** A ClientHello with the standard extensions that offers the cipher suites a case names. */
+const offering = (suites: readonly CipherSuite[]) => encode(standard(), new Uint8Array(), suites);
+
+/** The suite a configuration selects from a ClientHello's offer, or the alert it fails with. */
+const selected = (cipherSuites: readonly CipherSuite[], offered: readonly CipherSuite[]) => {
+  const parsed = parseOpening(offering(offered), preferences([0x807], cipherSuites));
+  return Result.isSuccess(parsed) ? parsed.success.suite : parsed.failure;
+};
 
 const parse = (input: Uint8Array) => parseOpening(input, preferences([0x807]));
 const rejects = (input: Uint8Array, description: number, name?: string) =>
@@ -29,6 +47,7 @@ const standardResult = () =>
       group: NAMED_GROUPS.find(({ id }) => id === 29),
       key: Uint8Array.of(9, ...new Uint8Array(31)),
     },
+    suite: AES128,
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
@@ -44,6 +63,7 @@ const keyShareResult = (group: 23 | 29) =>
   Result.succeed({
     _tag: "Ready",
     share: { group: NAMED_GROUPS.find(({ id }) => id === group), key: shareKey(group) },
+    suite: AES128,
     protocol: h3,
     transportParameters: Uint8Array.of(7),
     credential: 0,
@@ -87,6 +107,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
         input.set(0xaaaa, [...unknown]);
         const result = parseOpening(encode(input), {
           protocols: [protocol, h2],
+          cipherSuites: [CipherSuite.Aes128GcmSha256],
           credentials: [{ signatureScheme: 0x403 }],
           hosts: Option.none(),
         });
@@ -96,6 +117,7 @@ it.effect("preserves arbitrary ALPN bytes and transport parameters across unknow
             protocol,
             transportParameters: params,
             share: { group: NAMED_GROUPS.find(({ id }) => id === group), key },
+            suite: AES128,
             credential: 0,
             serverName: Option.none(),
           }),
@@ -150,6 +172,37 @@ it("distinguishes missing extensions, incompatible offers and invalid parameters
     [41, [], 109],
   ];
   for (const [id, data, code] of cases) rejects(encode(standard().set(id, data)), code);
+});
+
+it("negotiates the server's preferred cipher suite the client offered (RFC 8446 §4.1.2)", () => {
+  const both = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384];
+  const cases: readonly [string, readonly CipherSuite[], readonly CipherSuite[], typeof AES128][] =
+    [
+      ["the default configuration", [CipherSuite.Aes128GcmSha256], both, AES128],
+      [
+        "a server that prefers AES-256",
+        [CipherSuite.Aes256GcmSha384, CipherSuite.Aes128GcmSha256],
+        both,
+        AES256,
+      ],
+      [
+        "a server that prefers AES-128",
+        [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384],
+        [CipherSuite.Aes256GcmSha384, CipherSuite.Aes128GcmSha256],
+        AES128,
+      ],
+      ["only AES-256 configured", [CipherSuite.Aes256GcmSha384], both, AES256],
+    ];
+  for (const [name, configured, offered, expected] of cases) {
+    expect(selected(configured, offered), name).toEqual(expected);
+  }
+});
+
+it("rejects a ClientHello that shares no cipher suite with the server (RFC 8446 §4.1.2)", () => {
+  expect(selected([CipherSuite.Aes256GcmSha384], [CipherSuite.Aes128GcmSha256])).toMatchObject({
+    _tag: "TlsAlert",
+    description: 40,
+  });
 });
 
 it("rejects a client whose schemes no credential supports", () => {

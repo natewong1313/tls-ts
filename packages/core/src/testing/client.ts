@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import { KeyAgreement } from "effect/crypto";
-import { sha256Schedule } from "../handshake/schedule";
+import type { CipherSuite } from "../wire/codes";
+import { suiteFor } from "../handshake/schedule";
 import { type ClientHelloFields, clientHello, frame, h2, h3, type KeyShare } from "./client-hello";
 
 /** The X25519 named group (RFC 8446 §4.2.7). */
@@ -54,7 +55,8 @@ export const hello = (
   groups: readonly number[],
   shares: readonly KeyShare[],
   session: Uint8Array = new Uint8Array(0),
-) => clientHello({ ...CLIENT_HELLO, groups, shares, session });
+  suites: readonly number[] = CLIENT_HELLO.suites,
+) => clientHello({ ...CLIENT_HELLO, groups, shares, session, suites });
 
 /** One client key share: its group, the key pair behind it, and its encoded public key. */
 export interface Client {
@@ -76,6 +78,7 @@ export const offer = (client: Client, groups: readonly number[]) =>
 
 /** The parts of a server flight that the client's proof reads. */
 export interface Flight {
+  readonly cipherSuite: CipherSuite;
   /** The ServerHello. */
   readonly initial: Uint8Array;
   /** EncryptedExtensions through Finished. */
@@ -94,20 +97,21 @@ export const clientProof = Effect.fnUntraced(function* (
   before: readonly Uint8Array[],
 ) {
   const agreement = yield* KeyAgreement.KeyAgreement;
+  const { schedule } = suiteFor(flight.cipherSuite);
   const peer = yield* KeyAgreement.publicKey(
     pair.publicKey.algorithm,
     flight.initial.slice(SERVER_SHARE_OFFSET),
   );
-  const keys = yield* sha256Schedule.handshakeKeys(
+  const keys = yield* schedule.handshakeKeys(
     yield* agreement.deriveSharedSecret(pair.privateKey, peer),
-    yield* sha256Schedule.hash(...before, flight.initial),
+    yield* schedule.hash(...before, flight.initial),
   );
-  const throughHandshake = yield* sha256Schedule.hash(...before, flight.initial, flight.handshake);
+  const throughHandshake = yield* schedule.hash(...before, flight.initial, flight.handshake);
   return {
     keys,
     application: yield* keys.application(throughHandshake),
     finished: frame(20, [
-      ...(yield* sha256Schedule.serverFinished(keys.handshake.client, throughHandshake)),
+      ...(yield* schedule.serverFinished(keys.handshake.client, throughHandshake)),
     ]),
   };
 });
